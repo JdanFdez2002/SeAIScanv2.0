@@ -11,3 +11,6 @@ __pycache__/
 .env
 /Configuracion/local.*
 /Datos/*
+/Modelos/OCR/
+DatasetOCR/
+*.ocr.csv

@@ -1,0 +1,195 @@
+import csv
+import json
+import re
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+from Compartido.ocr import RegionOCR, ResultadoOCR
+
+DATOS = Path(__file__).resolve().parents[1] / "Datos" / "OCR"
+PARTICIONES = ("Desarrollo", "Evaluación")
+ESTADOS = ("Legible", "Ilegible", "Sin texto")
+DIFICULTADES = ("Sin clasificar", "Fácil", "Media", "Difícil")
+RESULTADOS_CODIGO = ("Completo", "Parcial", "Incorrecto", "Ausente", "Pendiente",
+                     "Ilegible", "Sin etiqueta", "Error de procesamiento")
+
+
+@dataclass(frozen=True)
+class Etiqueta:
+    codigo: str = ""
+    dificultad: str = DIFICULTADES[0]
+    estado: str = ESTADOS[0]
+    particion: str = PARTICIONES[0]
+    adicionales: tuple[str, ...] = ()
+
+
+class Etiquetas:
+    def __init__(self):
+        DATOS.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(DATOS / "etiquetas.sqlite3")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS etiquetas
+            (ruta TEXT PRIMARY KEY, codigo TEXT, dificultad TEXT, estado TEXT, particion TEXT)""")
+        columnas = {fila[1] for fila in self.db.execute("PRAGMA table_info(etiquetas)")}
+        if "adicionales" not in columnas:
+            self.db.execute("ALTER TABLE etiquetas ADD COLUMN adicionales TEXT NOT NULL DEFAULT '[]'")
+
+    def leer(self, ruta: Path) -> Etiqueta:
+        fila = self.db.execute("SELECT codigo,dificultad,estado,particion,adicionales FROM etiquetas WHERE ruta=?",
+                               (str(ruta.resolve()),)).fetchone()
+        return Etiqueta(*fila[:4], tuple(json.loads(fila[4]))) if fila else Etiqueta()
+
+    def guardar(self, ruta: Path, etiqueta: Etiqueta):
+        with self.db:
+            self.db.execute("""INSERT OR REPLACE INTO etiquetas
+                            (ruta,codigo,dificultad,estado,particion,adicionales) VALUES (?,?,?,?,?,?)""",
+                            (str(ruta.resolve()), etiqueta.codigo, etiqueta.dificultad, etiqueta.estado,
+                             etiqueta.particion, json.dumps(etiqueta.adicionales, ensure_ascii=False)))
+
+
+def evaluar_codigos(etiqueta: Etiqueta, resultado: ResultadoOCR | None, estado_exacto: str):
+    codigos = {}
+    if etiqueta.estado == "Legible":
+        for codigo in (etiqueta.codigo, *etiqueta.adicionales):
+            normalizado = "".join(codigo.casefold().split())
+            if normalizado:
+                codigos.setdefault(normalizado, codigo)
+    if resultado is None or estado_exacto in ("Error de procesamiento", "Ilegible"):
+        return estado_exacto, [], [], None
+    lectura = resultado.texto.casefold()
+    if etiqueta.estado == "Sin texto":
+        return ("Incorrecto" if lectura.strip() else "Completo"), [], [], 0
+    if not codigos:
+        return "Sin etiqueta", [], [], None
+
+    reconocidos, omitidos = [], []
+    for normalizado, codigo in codigos.items():
+        patron = r"(?<![^\W_])" + r"\s*".join(map(re.escape, normalizado)) + r"(?![^\W_])"
+        (reconocidos if re.search(patron, lectura) else omitidos).append(codigo)
+    if not omitidos:
+        estado = "Completo"
+    elif reconocidos:
+        estado = "Parcial"
+    else:
+        estado = "Incorrecto" if lectura.strip() else "Ausente"
+    return estado, reconocidos, omitidos, len(codigos)
+
+
+def distancia(referencia: str, lectura: str) -> int:
+    anterior = list(range(len(lectura) + 1))
+    for i, esperado in enumerate(referencia, 1):
+        fila = [i]
+        for j, recibido in enumerate(lectura, 1):
+            fila.append(min(fila[-1]+1, anterior[j]+1, anterior[j-1]+(esperado != recibido)))
+        anterior = fila
+    return anterior[-1]
+
+
+def evaluar(ruta: Path, etiqueta: Etiqueta, resultado: ResultadoOCR | None, error: str = "") -> dict:
+    lectura = resultado.texto if resultado is not None else ""
+    referencia = "" if etiqueta.estado == "Sin texto" else etiqueta.codigo
+    cambios = None
+    if error:
+        estado = "Error de procesamiento"
+    elif resultado is None:
+        estado = "Pendiente"
+    elif etiqueta.estado == "Ilegible":
+        estado = "Ilegible"
+    elif not referencia and etiqueta.estado != "Sin texto":
+        estado = "Sin etiqueta"
+    else:
+        cambios = distancia(referencia, lectura)
+        if lectura == referencia:
+            estado = "Exacta"
+        elif lectura:
+            estado = "Incorrecta"
+        else:
+            estado = "Ausente"
+    estado_codigo, reconocidos, omitidos, cantidad = evaluar_codigos(etiqueta, resultado, estado)
+    return dict(archivo=str(ruta), particion=etiqueta.particion, dificultad=etiqueta.dificultad,
+                estado=etiqueta.estado, referencia=referencia, lectura=lectura, resultado=estado,
+                ediciones=cambios, segundos=resultado.segundos if resultado else None,
+                dispositivo=resultado.dispositivo if resultado else "", error=error,
+                resultado_codigo=estado_codigo, codigos_evaluados=cantidad,
+                codigos_reconocidos=len(reconocidos),
+                referencias_adicionales_json=json.dumps(etiqueta.adicionales, ensure_ascii=False),
+                reconocidos_json=json.dumps(reconocidos, ensure_ascii=False),
+                omitidos_json=json.dumps(omitidos, ensure_ascii=False))
+
+
+def metricas(filas):
+    puntuadas = [f for f in filas if f["ediciones"] is not None]
+    exactas = sum(f["resultado"] == "Exacta" for f in puntuadas)
+    incorrectas = sum(f["resultado"] == "Incorrecta" for f in puntuadas)
+    ausentes = sum(f["resultado"] == "Ausente" for f in puntuadas)
+    caracteres = sum(len(f["referencia"]) for f in puntuadas)
+    tiempos = [f["segundos"] for f in filas if f["segundos"] is not None]
+    por_codigo = [f for f in filas if f["codigos_evaluados"] is not None]
+    completos, parciales, errores_codigo, ausentes_codigo = (
+        sum(f["resultado_codigo"] == estado for f in por_codigo) for estado in RESULTADOS_CODIGO[:4])
+    esperados = sum(f["codigos_evaluados"] for f in por_codigo)
+    reconocidos = sum(f["codigos_reconocidos"] for f in por_codigo)
+    return dict(evaluables=len(puntuadas), total=len(filas), incorrectas=incorrectas, ausentes=ausentes,
+                exactitud_pct=100 * exactas / len(puntuadas) if puntuadas else None,
+                cer_pct=100 * sum(f["ediciones"] for f in puntuadas) / caracteres if caracteres else None,
+                media_segundos=sum(tiempos) / len(tiempos) if tiempos else None,
+                fotos_evaluables_codigo=len(por_codigo), completos=completos, parciales=parciales,
+                incorrectos_codigo=errores_codigo, ausentes_codigo=ausentes_codigo,
+                completo_pct=100 * completos / len(por_codigo) if por_codigo else None,
+                codigos_esperados=esperados, codigos_reconocidos=reconocidos,
+                codigos_reconocidos_pct=100 * reconocidos / esperados if esperados else None)
+
+
+def resumen(filas):
+    m = metricas(filas)
+    def formato(clave, unidad):
+        return "—" if m[clave] is None else f"{m[clave]:.3f} {unidad}"
+    return (f"{m['evaluables']}/{m['total']} evaluables · Exactitud {formato('exactitud_pct', '%')} · "
+            f"CER {formato('cer_pct', '%')}\nIncorrectas {m['incorrectas']} · Ausentes {m['ausentes']} · "
+            f"Tiempo medio {formato('media_segundos', 's')}\n"
+            f"Códigos {m['codigos_reconocidos']}/{m['codigos_esperados']} "
+            f"({formato('codigos_reconocidos_pct', '%')}) · Completo {formato('completo_pct', '%')}\n"
+            f"Completos {m['completos']} · Parciales {m['parciales']} · "
+            f"Incorrectos {m['incorrectos_codigo']} · Ausentes {m['ausentes_codigo']}")
+
+
+def exportar(ruta, filas):
+    por_particion = {p: metricas([f for f in filas if f["particion"] == p]) for p in PARTICIONES}
+    por_grupo = {(p, d): metricas([f for f in filas if f["particion"] == p and f["dificultad"] == d])
+                 for p in PARTICIONES for d in DIFICULTADES}
+    filas = [dict(f, **{f"particion_{k}": v for k, v in por_particion[f["particion"]].items()},
+                  **{f"grupo_{k}": v for k, v in por_grupo[f["particion"], f["dificultad"]].items()})
+             for f in filas]
+    with ruta.open("w", newline="", encoding="utf-8-sig") as archivo:
+        escritor = csv.DictWriter(archivo, fieldnames=filas[0].keys())
+        escritor.writeheader()
+        escritor.writerows(filas)
+
+
+CAMPOS_AJUSTES = ("grados", "gris", "contraste", "nitidez", "escala", "binaria",
+                  "dispositivo_solicitado", "umbral_deteccion", "umbral_reconocimiento")
+
+
+def importar_lecturas(ruta: Path):
+    lecturas = {}
+    with ruta.open(newline="", encoding="utf-8-sig") as archivo:
+        lector = csv.DictReader(archivo)
+        requeridos = {"archivo", "lectura", "regiones_json", "segundos", "dispositivo", "error"}
+        if not requeridos.issubset(lector.fieldnames or ()):
+            raise ValueError("El CSV debe ser una exportación del laboratorio OCR.")
+        for fila in lector:
+            if not fila["archivo"]:
+                raise ValueError(f"Falta la ruta de la fotografía en la fila {lector.line_num}.")
+            if fila["segundos"] == "" and not fila["error"]:
+                continue
+            resultado = None
+            if not fila["error"]:
+                regiones = tuple(RegionOCR(r["texto"], float(r["confianza"]),
+                                           tuple(tuple(p) for p in r["puntos"]))
+                                 for r in json.loads(fila["regiones_json"] or "[]"))
+                resultado = ResultadoOCR(regiones, float(fila["segundos"]), fila["dispositivo"])
+                if resultado.texto != fila["lectura"]:
+                    raise ValueError(f"La lectura y las regiones difieren en la fila {lector.line_num}.")
+            foto = Path(fila["archivo"]).resolve()
+            lecturas[foto] = resultado, fila["error"], {k: fila.get(k, "") for k in CAMPOS_AJUSTES}
+    return lecturas

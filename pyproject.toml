@@ -14,9 +14,14 @@ dependencies = [
 ]
 
 [tool.setuptools]
-packages = ["Camara", "Captura", "Compartido", "Configuracion", "Seguimiento"]
+packages = ["Camara", "Captura", "Compartido", "Configuracion", "OCR", "Seguimiento"]
 
 [project.optional-dependencies]
+ocr = [
+    "rapidocr==3.10.0",
+    "torch==2.15.0",
+    "opencv-python-headless==4.14.0.94",
+]
 seguimiento = [
     "torch==2.15.0",
     "torchvision==0.29.2",
