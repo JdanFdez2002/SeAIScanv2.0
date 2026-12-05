@@ -10,7 +10,7 @@ from time import monotonic
 import requests
 from requests.auth import HTTPDigestAuth
 
-from Compartido.camara import CameraConnection, PtzSnapshot
+from Compartido.camara import CameraConnection, PtzPosition, PtzPositionSample, PtzSnapshot
 
 
 PTZ_CHANNEL = "/ISAPI/PTZCtrl/channels/1"
@@ -83,6 +83,14 @@ class IsapiController:
         self._unconfirmed: dict[str, str] = {}
         self._available: set[str] = set()
         self._deadline: float | None = None
+        self._position_request: tuple[float, float, bool] | None = None
+        self._position_sample: PtzPositionSample | None = None
+        self._position_unavailable = False
+        self._zoom_range: tuple[str, str, float, float] | None = None
+        self._zoom_sample: tuple[float, float | None] | None = None
+        self._focus_request: tuple[tuple[int, int, int, int], float] | None = None
+        self._focus_applied = False
+        self._digital_zoom_configured = False
         self._closing = False
         self._status = "Consultando capacidades…"
         self._session: requests.Session
@@ -103,6 +111,7 @@ class IsapiController:
         with self._condition:
             if self._closing or self._unconfirmed:
                 return
+            self._focus_request = None
             if "direction" not in self._available:
                 pan = tilt = 0
             if "zoom" not in self._available:
@@ -112,10 +121,116 @@ class IsapiController:
                 desired["ptz"] = (pan, tilt, zoom)
             if focus and "focus" in self._available:
                 desired["focus"] = (focus,)
+            if desired:
+                self._position_request = None
             self._stops.update(self._desired.keys() - desired.keys())
             self._desired = desired
             self._deadline = until if desired else None
             self._condition.notify()
+
+    def sample_position(self, observed_at: float, *, until: float, zoom_only: bool = False) -> None:
+        """En reposo, solicita la posición PTZ o la fracción del recorrido óptico."""
+        if not isfinite(observed_at) or not isfinite(until):
+            raise ValueError("La observación y el vencimiento PTZ deben ser tiempos monotónicos finitos.")
+        with self._condition:
+            supported = self._zoom_range is not None if zoom_only else not self._position_unavailable
+            if (not self._closing and supported and not self._unconfirmed
+                    and not self._desired and self._position_request is None
+                    and "direction" in self._available and monotonic() < until):
+                self._position_request = (observed_at, until, zoom_only)
+                self._condition.notify()
+
+    def zoom_snapshot(self) -> tuple[tuple[float, float | None] | None, bool]:
+        """Devuelve la última fracción del recorrido óptico y si el canal declara su rango."""
+        with self._condition:
+            return self._zoom_sample, self._zoom_range is not None
+
+    def focus_region(self, rect: tuple[int, int, int, int], *, until: float) -> bool:
+        """Solicita Regional Focus en coordenadas ISAPI 0–1000 cuando los ejes están quietos."""
+        if len(rect) != 4 or any(type(v) is not int for v in rect) or not isfinite(until):
+            raise ValueError("Rectángulo o vencimiento de enfoque inválido.")
+        x1, y1, x2, y2 = rect
+        if not (0 <= x1 < x2 <= 1000 and 0 <= y1 < y2 <= 1000):
+            raise ValueError("Región de enfoque fuera del encuadre.")
+        with self._condition:
+            if (self._closing or self._stops or self._unconfirmed or self._desired or monotonic() >= until
+                    or "regional_focus" not in self._available or self._focus_request is not None):
+                return False
+            self._focus_request = (rect, until)
+            self._focus_applied = False
+            self._condition.notify()
+            return True
+
+    def regional_focus_status(self) -> str:
+        with self._condition:
+            if "regional_focus" not in self._available:
+                return "Autofoco de cámara"
+            if self._focus_request:
+                return "Enfoque regional solicitado"
+            return "Región de enfoque aceptada" if self._focus_applied else "Enfoque regional disponible"
+
+    @property
+    def digital_zoom_configured(self) -> bool:
+        """Indica si el canal declaró un factor digital superior a 1× al conectar."""
+        return self._digital_zoom_configured
+
+    def cancel_region_focus(self) -> None:
+        with self._condition:
+            self._focus_request = None
+            self._focus_applied = False
+
+    def _apply_focus_region(self, request) -> None:
+        rect, until = request
+        root = ET.Element("RegionalFocus", {"version": "2.0", "xmlns": "http://www.isapi.com/ver20/XMLSchema"})
+        for tag, x, y in (("StartPoint", *rect[:2]), ("EndPoint", *rect[2:])):
+            point = ET.SubElement(root, tag)
+            ET.SubElement(point, "positionX").text = str(x)
+            ET.SubElement(point, "positionY").text = str(y)
+        with self._condition:
+            if self._focus_request is not request:
+                return
+            if self._closing or self._unconfirmed or self._desired or self._stops:
+                self._focus_request = None
+                return
+        accepted = False
+        try:
+            if monotonic() < until:
+                self._request("PUT", "/ISAPI/Image/channels/1/regionalFocus", ET.tostring(root), timeout=(0.25, 0.30))
+                accepted = True
+        except _IsapiError:
+            with self._condition:
+                self._available.discard("regional_focus")
+        finally:
+            with self._condition:
+                if self._focus_request is request:
+                    self._focus_request = None
+                    self._focus_applied = accepted
+
+    def position_snapshot(self) -> tuple[PtzPositionSample | None, bool]:
+        """Devuelve la última lectura y si el control absoluto resultó incompatible."""
+        with self._condition:
+            return self._position_sample, self._position_unavailable
+
+    def move_absolute(self, position: PtzPosition, *, until: float) -> bool:
+        """Solicita o renueva un destino absoluto con parada al vencer el plazo."""
+        if not isfinite(until):
+            raise ValueError("El vencimiento PTZ debe ser un tiempo monotónico finito.")
+        with self._condition:
+            if (self._closing or self._unconfirmed or self._position_unavailable
+                    or "direction" not in self._available or monotonic() >= until):
+                return False
+            values = (position.elevation, position.azimuth)
+            if position.zoom is not None and "zoom" in self._available:
+                values += (position.zoom,)
+            desired = {"absolute": values}
+            if self._desired and self._desired != desired:
+                return False
+            self._position_request = None
+            self._desired = desired
+            self._deadline = until
+            self._focus_request = None
+            self._condition.notify()
+            return True
 
     def stop(self) -> None:
         """Descarta el movimiento solicitado y prioriza las órdenes a cero."""
@@ -137,6 +252,8 @@ class IsapiController:
         self._thread.join()
 
     def _queue_stop(self) -> None:
+        self._focus_request = None
+        self._focus_applied = False
         self._stops.update(self._desired)
         self._stops.update(self._unconfirmed)
         if self._available & {"direction", "zoom"}:
@@ -145,13 +262,15 @@ class IsapiController:
             self._stops.add("focus")
         self._desired.clear()
         self._deadline = None
+        self._position_request = None
         self._condition.notify()
 
-    def _request(self, method: str, path: str, data: bytes | None = None) -> dict[str, ET.Element]:
+    def _request(self, method: str, path: str, data: bytes | None = None,
+                 *, timeout: tuple[float, float] = (1, 1.5)) -> dict[str, ET.Element]:
         headers = {"Content-Type": "application/xml"} if data is not None else None
         try:
             response = self._session.request(method, self._base_url + path, data=data,
-                                             headers=headers, timeout=(1, 1.5), allow_redirects=False)
+                                             headers=headers, timeout=timeout, allow_redirects=False)
         except requests.Timeout:
             raise _IsapiError("Tiempo de espera agotado.") from None
         except requests.RequestException:
@@ -195,29 +314,129 @@ class IsapiController:
             available.discard("direction")
         if flags.get("isSupportZoom") == "false":
             available.discard("zoom")
+        try:
+            image = self._request("GET", "/ISAPI/Image/channels/1/capabilities")
+        except _IsapiError:
+            image = {}
+        region = image.get("isSupportRegionalFocus")
+        if "DigitalZoom" in image:
+            try:
+                digital = self._request("GET", "/ISAPI/Image/channels/1").get("DigitalZoom")
+                if digital is not None:
+                    ratio = digital.findtext("{*}ZoomRatio", default="").strip().lower().removesuffix("x")
+                    self._digital_zoom_configured = float(ratio) > 1.0
+            except (_IsapiError, ValueError):
+                pass
+        if region is None:
+            try:
+                cap = self._request("GET", "/ISAPI/Image/channels/1/imageCap")
+                region = cap.get("isSupportRegionalFocus")
+            except _IsapiError:
+                pass
+        if region is not None and (region.text or "").strip().lower() in {"true", "1"}:
+            available.add("regional_focus")
         if flags.get("isSupportFocus") == "false":
             available.discard("focus")
         elif flags.get("isSupportFocus") != "true":
-            try:
-                image = self._request("GET", "/ISAPI/Image/channels/1/capabilities")
-            except _IsapiError:
-                image = {}
             focus_style = image.get("focusStyle")
             if focus_style is not None:
                 modes = {mode.strip().casefold() for mode in focus_style.get("opt", "").split(",")}
                 if modes == {"auto"}:
                     available.discard("focus")
+        if "zoom" in available and not self._digital_zoom_configured:
+            self._zoom_range = self._optical_zoom_range(ptz)
         return available
+
+    def _optical_zoom_range(self, ptz: dict[str, ET.Element]) -> tuple[str, str, float, float] | None:
+        high = ptz.get("AbsoluteHigh")
+        legacy = high.find("{*}absoluteZoom") if high is not None else None
+        path = PTZ_CHANNEL + "/absoluteEx"
+        try:
+            fields = self._request("GET", path + "/capabilities", timeout=(0.25, 0.30))
+        except _IsapiError:
+            fields = {}
+        for endpoint, name, node in ((path, "absoluteZoom", fields.get("absoluteZoom")),
+                                     (path, "focalLen", fields.get("focalLen")),
+                                     (PTZ_CHANNEL + "/status", "absoluteZoom", legacy)):
+            if node is None:
+                continue
+            try:
+                lower, upper = float(node.attrib["min"]), float(node.attrib["max"])
+            except (KeyError, ValueError):
+                continue
+            if isfinite(lower) and isfinite(upper) and 0 <= lower < upper:
+                return endpoint, name, lower, upper
+        return None
 
     def _send(self, axis: str, values: tuple[int, ...]) -> None:
         if axis == "focus":
             path, root_tag, names = FOCUS_PATH, "FocusData", ("focus",)
+        elif axis == "absolute":
+            path, root_tag = PTZ_CHANNEL + "/absolute", "PTZData"
+            names = ("elevation", "azimuth", "absoluteZoom")
         else:
             path, root_tag, names = PTZ_CHANNEL + "/continuous", "PTZData", ("pan", "tilt", "zoom")
         root = ET.Element(root_tag, {"version": "2.0", "xmlns": XML_NS})
+        target = ET.SubElement(root, "AbsoluteHigh") if axis == "absolute" else root
         for name, value in zip(names, values):
-            ET.SubElement(root, name).text = str(value)
+            ET.SubElement(target, name).text = str(value)
         self._request("PUT", path, ET.tostring(root, encoding="utf-8"))
+
+    def _read_position(self, request: tuple[float, float, bool]) -> None:
+        with self._condition:
+            if self._position_request is not request:
+                return
+        observed_at, until, zoom_only = request
+        if zoom_only:
+            self._read_zoom(request)
+            return
+        position = None
+        unsupported = False
+        if monotonic() < until:
+            try:
+                fields = self._request("GET", PTZ_CHANNEL + "/status", timeout=(0.25, 0.30))
+                angles = {node.tag.rsplit("}", 1)[-1]: node.text for node in fields["AbsoluteHigh"].iter()}
+                try:
+                    zoom = int(angles["absoluteZoom"])
+                except (KeyError, ValueError, TypeError):
+                    zoom = None
+                if zoom is not None and not 0 <= zoom <= 1000:
+                    zoom = None
+                position = PtzPosition(int(angles["elevation"]), int(angles["azimuth"]), zoom)
+            except _IsapiError as error:
+                unsupported = error.unsupported
+            except (KeyError, ValueError, TypeError):
+                unsupported = True
+        with self._condition:
+            if self._position_request is request:
+                self._position_request = None
+                self._position_unavailable = unsupported
+                if position is not None and monotonic() < until:
+                    self._position_sample = PtzPositionSample(observed_at, position)
+
+    def _read_zoom(self, request: tuple[float, float, bool]) -> None:
+        observed_at, until, _ = request
+        fraction = None
+        unsupported = False
+        if self._zoom_range is not None and monotonic() < until:
+            path, field, lower, upper = self._zoom_range
+            try:
+                fields = self._request("GET", path, timeout=(0.25, 0.30))
+                raw = (fields["AbsoluteHigh"].findtext("{*}absoluteZoom")
+                       if path.endswith("/status") else fields[field].text)
+                value = float(raw)
+                if lower <= value <= upper:
+                    fraction = (value - lower) / (upper - lower)
+            except _IsapiError as error:
+                unsupported = error.unsupported
+            except (KeyError, TypeError, ValueError):
+                pass
+        with self._condition:
+            if self._position_request is request:
+                self._position_request = None
+                self._zoom_sample = (observed_at, fraction if monotonic() < until else None)
+                if unsupported:
+                    self._zoom_range = None
 
     def _ready_status(self) -> str:
         return "Disponible" if self._available else "Sin controles compatibles"
@@ -264,7 +483,8 @@ class IsapiController:
         active: dict[str, tuple[int, ...]] = {}
         while True:
             with self._condition:
-                while not (self._closing or self._stops or self._desired != active):
+                while not (self._closing or self._stops or self._desired != active
+                           or self._position_request is not None or self._focus_request is not None):
                     remaining = None if self._deadline is None else self._deadline - monotonic()
                     if remaining is not None and remaining <= 0:
                         break
@@ -275,6 +495,9 @@ class IsapiController:
                     self._deadline = None
                 stops = self._stops | (active.keys() - self._desired.keys())
                 self._stops.clear()
+                if "absolute" in stops:
+                    stops.remove("absolute")
+                    stops.add("ptz")
                 previous_ptz = active.get("ptz", ZERO["ptz"])
                 desired_ptz = self._desired.get("ptz", ZERO["ptz"])
                 # Hikvision puede mantener un eje si recibe un cero junto a otro eje activo.
@@ -284,25 +507,36 @@ class IsapiController:
                 if not stops:
                     if self._closing:
                         return
-                    axis, values = next((axis, values) for axis, values in self._desired.items()
-                                        if active.get(axis) != values)
-                    groups = self._groups(axis, values)
-                    if not groups <= self._available:
-                        del self._desired[axis]
-                        continue
-                    previous = active.get(axis)
-                    # Un PUT sin respuesta puede haber llegado al dispositivo.
-                    active[axis] = values
+                    request = self._position_request
+                    focus_request = self._focus_request
+                    if request is None and focus_request is None:
+                        axis, values = next((axis, values) for axis, values in self._desired.items()
+                                            if active.get(axis) != values)
+                        groups = self._groups(axis, values)
+                        if not groups <= self._available:
+                            del self._desired[axis]
+                            continue
+                        previous = active.get(axis)
+                        # Un PUT sin respuesta puede haber llegado al dispositivo.
+                        active[axis] = values
 
             if stops:
                 self._stop_axes(stops, active)
+                continue
+            if focus_request is not None:
+                self._apply_focus_region(focus_request)
+                continue
+            if request is not None:
+                self._read_position(request)
                 continue
             try:
                 self._send(axis, values)
             except _IsapiError as error:
                 with self._condition:
                     self._status = str(error)
-                    if error.unsupported and len(groups) == 1:
+                    if axis == "absolute":
+                        self._position_unavailable = True
+                    elif error.unsupported and len(groups) == 1:
                         self._available.difference_update(groups)
                     if error.unsupported:
                         if previous is None:
@@ -311,6 +545,7 @@ class IsapiController:
                             active[axis] = previous
                     self._desired.clear()
                     self._deadline = None
+                    self._position_request = None
                     self._stops.update(active)
             else:
                 with self._condition:
@@ -320,6 +555,8 @@ class IsapiController:
     def _groups(axis: str, values: tuple[int, ...]) -> set[str]:
         if axis == "focus":
             return {"focus"}
+        if axis == "absolute":
+            return {"direction", "zoom"} if len(values) == 3 else {"direction"}
         pan, tilt, zoom = values
         groups = {"direction"} if pan or tilt else set()
         if zoom:
@@ -328,7 +565,10 @@ class IsapiController:
 
     def _stop_axes(self, stops: set[str], active: dict[str, tuple[int, ...]]) -> None:
         failed = {}
-        ordered = sorted(stops, key=lambda axis: (axis not in active, axis == "focus"))
+        active_axes = set(active)
+        if "absolute" in active_axes:
+            active_axes.add("ptz")
+        ordered = sorted(stops, key=lambda axis: (axis not in active_axes, axis == "focus"))
         for _ in range(2):
             failed.clear()
             for axis in ordered:
@@ -339,7 +579,7 @@ class IsapiController:
                         groups = {"focus"} if axis == "focus" else {"direction", "zoom"}
                         with self._condition:
                             self._available.difference_update(groups)
-                            if axis in active or axis in self._unconfirmed:
+                            if axis in active_axes or axis in self._unconfirmed:
                                 failed[axis] = str(error)
                     else:
                         failed[axis] = str(error)
@@ -351,11 +591,14 @@ class IsapiController:
             had_unconfirmed = bool(self._unconfirmed)
             for axis in stops:
                 active.pop(axis, None)
+                if axis == "ptz":
+                    active.pop("absolute", None)
                 self._unconfirmed.pop(axis, None)
             self._unconfirmed.update(failed)
             if self._unconfirmed:
                 self._desired.clear()
                 self._deadline = None
+                self._position_request = None
                 detail = next(iter(self._unconfirmed.values()))
                 self._status = f"Parada sin confirmar. {detail}"
             elif had_unconfirmed or self._status == "Disponible":

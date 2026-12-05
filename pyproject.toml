@@ -14,4 +14,12 @@ dependencies = [
 ]
 
 [tool.setuptools]
-packages = ["Camara", "Compartido", "Configuracion"]
+packages = ["Camara", "Compartido", "Configuracion", "Seguimiento"]
+
+[project.optional-dependencies]
+seguimiento = [
+    "torch==2.15.0",
+    "torchvision==0.29.2",
+    "ultralytics-opencv-headless==8.4.55",
+    "opencv-python-headless==4.14.0.94",
+]

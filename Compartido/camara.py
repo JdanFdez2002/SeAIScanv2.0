@@ -60,3 +60,22 @@ class PtzSnapshot:
     available: frozenset[str]
     status: str
     stop_unconfirmed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PtzPosition:
+    elevation: int
+    azimuth: int
+    zoom: int | None = None
+
+    def __post_init__(self) -> None:
+        if (type(self.elevation) is not int or not -900 <= self.elevation <= 2700
+                or type(self.azimuth) is not int or not 0 <= self.azimuth <= 3600
+                or (self.zoom is not None and (type(self.zoom) is not int or not 0 <= self.zoom <= 1000))):
+            raise ValueError("La posición absoluta PTZ está fuera de rango.")
+
+
+@dataclass(frozen=True, slots=True)
+class PtzPositionSample:
+    observed_at: float
+    position: PtzPosition
