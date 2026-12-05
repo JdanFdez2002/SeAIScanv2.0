@@ -1,12 +1,17 @@
 import os
+from collections import deque
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Condition, Thread
 from time import monotonic
 
+from numpy import uint8
+from numpy.typing import NDArray
+
 from Compartido.camara import VideoFrame
 from Compartido.seguimiento import RESULT_MAX_AGE_SECONDS, Detection, DetectionResult
-from Configuracion.seguimiento import TrackingSettings
+from Configuracion.seguimiento import INFERENCE_SIZES, TrackingSettings
 
 
 MODEL_PATH = Path(__file__).resolve().parents[1] / "Modelos" / "weights.pt"
@@ -21,6 +26,14 @@ class DetectorSnapshot:
     status: str
     result: DetectionResult | None = None
     device: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PhotoRequest:
+    pixels: NDArray[uint8]
+    threshold: float
+    size: int
+    result: Future[tuple[tuple[Detection, ...], str]]
 
 
 def _region_image(frame, tile: int):
@@ -172,6 +185,7 @@ class Detector:
         self._snapshot = DetectorSnapshot(False, "Desactivada")
         self._generation = 0
         self._pending: tuple[VideoFrame, tuple[float, float] | None] | None = None
+        self._photos: deque[_PhotoRequest] = deque()
         self._last_sequence: int | None = None
         self._closing = False
         self._thread = Thread(target=self._run, name="Seguimiento YOLO", daemon=True)
@@ -218,10 +232,27 @@ class Detector:
         with self._condition:
             return self._snapshot
 
+    def detect_photo(self, pixels: NDArray[uint8], *, confidence: int,
+                     inference_size: int) -> tuple[tuple[Detection, ...], str]:
+        """Procesa una foto BGR completa con el mismo modelo y devuelve cajas y dispositivo."""
+        if type(confidence) is not int or not 1 <= confidence <= 100:
+            raise ValueError("La confianza debe estar entre 1 y 100 %.")
+        if type(inference_size) is not int or inference_size not in INFERENCE_SIZES:
+            raise ValueError("Tamaño de inferencia no disponible.")
+        result = Future()
+        with self._condition:
+            if self._closing:
+                raise RuntimeError("El detector está cerrado.")
+            self._photos.append(_PhotoRequest(pixels, confidence / 100, inference_size, result))
+            self._condition.notify()
+        return result.result()
+
     def request_close(self) -> None:
         with self._condition:
             self._closing = True
             self._invalidate()
+            while self._photos:
+                self._photos.popleft().result.cancel()
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()
@@ -236,15 +267,19 @@ class Detector:
         last_generation = -1
         while True:
             with self._condition:
-                self._condition.wait_for(lambda: self._closing or self._pending is not None)
+                self._condition.wait_for(
+                    lambda: self._closing or self._photos or self._pending is not None
+                )
                 if self._closing:
                     return
-                (frame, search_center), self._pending = self._pending, None
+                photo = self._photos.popleft() if self._photos else None
+                if photo is None:
+                    (frame, search_center), self._pending = self._pending, None
                 settings = self._settings
                 generation = self._generation
                 options = (settings.device, settings.fp16)
                 loading = model is None or options != loaded_options
-                if loading:
+                if loading and photo is None:
                     self._snapshot = DetectorSnapshot(True, "Cargando modelo local…")
 
             try:
@@ -252,6 +287,16 @@ class Detector:
                     model = None
                     model = _YoloModel(self._model_path, *options)
                     loaded_options = options
+                if photo is not None:
+                    height, width = photo.pixels.shape[:2]
+                    rows = model.predict(photo.pixels, photo.threshold, photo.size)
+                    boxes = _detections(
+                        (row for row in rows if row[4] >= photo.threshold),
+                        model.labels, (0, 0, width, height), photo.pixels,
+                    )
+                    photo.result.set_result((boxes, model.device_label))
+                    continue
+                if loading:
                     with self._condition:
                         if generation != self._generation:
                             continue
@@ -304,6 +349,9 @@ class Detector:
             except Exception as error:
                 action = "cargar el modelo" if model is None else "inferir"
                 model = None
+                if photo is not None:
+                    photo.result.set_exception(error)
+                    continue
                 detail = str(error).splitlines()
                 with self._condition:
                     if generation == self._generation:
