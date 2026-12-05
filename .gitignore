@@ -1,0 +1,13 @@
+# Entornos y artefactos de Python
+.venv/
+venv/
+__pycache__/
+*.py[codz]
+*.egg-info/
+/build/
+/dist/
+
+# Configuración local y datos de operación
+.env
+/Configuracion/local.*
+/Datos/*

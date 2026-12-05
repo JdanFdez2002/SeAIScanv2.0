@@ -1,0 +1,1 @@
+"""Configuración persistente de SeAIScan."""
