@@ -19,12 +19,19 @@ packages = ["Camara", "Captura", "Compartido", "Configuracion", "OCR", "Seguimie
 [project.optional-dependencies]
 ocr = [
     "rapidocr==3.10.0",
-    "torch==2.15.0",
+    "torch==2.15.0+cu132",
     "opencv-python-headless==4.14.0.94",
 ]
 seguimiento = [
-    "torch==2.15.0",
-    "torchvision==0.29.2",
+    "torch==2.15.0+cu132",
+    "torchvision==0.29.2+cu132",
+    "ultralytics-opencv-headless==8.4.55",
+    "opencv-python-headless==4.14.0.94",
+]
+cuda126 = [
+    "rapidocr==3.10.0",
+    "torch==2.14.1+cu126",
+    "torchvision==0.29.1+cu126",
     "ultralytics-opencv-headless==8.4.55",
     "opencv-python-headless==4.14.0.94",
 ]

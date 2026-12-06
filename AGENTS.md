@@ -8,7 +8,7 @@
 
 ## Arquitectura
 
-- Usa Python y PySide6 como tecnologías principales. Usa un entorno virtual compartido y admite otro únicamente ante una incompatibilidad técnica demostrable.
+- Usa Python y PySide6 como tecnologías principales. Mantén un único código fuente y una sola `.venv` por equipo, compartida por todos los módulos.
 - Proporciona a cada módulo funcional su propia interfaz gráfica ejecutable de forma independiente. Desde la raíz debe ser posible ejecutar comandos como `python ./Seguimiento/seguimiento.py` cuando exista el módulo.
 - Resuelve las importaciones cruzadas con paquetes instalables e importaciones absolutas. Mantén `sys.path` intacto.
 - Haz que las interfaces independientes y `Principal` consuman los mismos motores. Mantén los motores libres de dependencias de las interfaces gráficas y reutiliza la implementación existente.
@@ -22,7 +22,9 @@
 - Prioriza CUDA para la inferencia de modelos compatibles. Evalúa NVDEC para decodificar video RTSP y usa la GPU para procesar imágenes cuando aporte una mejora real de rendimiento.
 - Prioriza baja latencia, estabilidad y precisión. Evita transferencias innecesarias entre RAM y VRAM.
 - Mantén los modelos cargados en memoria cuando resulte conveniente y evita instancias innecesarias del mismo modelo.
-- Detecta automáticamente las capacidades del hardware. Ofrece selección de dispositivo `automática`, `CUDA` o `CPU` e informa claramente cuando un componente opere en CPU en lugar de GPU.
-- Usa la RTX 5050 como equipo de desarrollo y evita fijar límites de rendimiento específicos de esa GPU. Permite aprovechar una estación con una GPU NVIDIA más potente.
-- Centraliza la gestión de dependencias y de compatibilidad CUDA. Facilita la reinstalación en otro computador mediante la recreación del entorno a partir de las dependencias declaradas, sin copiar entornos virtuales.
+- Mantén el software independiente del modelo de GPU. La GTX 1050 Ti se usa exclusivamente para desarrollo temporal. El equipo del proyecto utiliza una RTX 5050 y migrará a una GPU NVIDIA más potente.
+- Los requisitos compartidos pueden declarar varias combinaciones compatibles de PyTorch, TorchVision y CUDA. Fija las tres versiones como un conjunto en cada opción de instalación. Selecciona e instala en la `.venv` la combinación correspondiente al hardware y al controlador de cada equipo. Conserva las dependencias generales del proyecto ante las limitaciones del equipo doméstico y recrea el entorno a partir de las dependencias declaradas y los recursos locales que correspondan.
+- No introduzcas código, motores duplicados ni parches específicos para la GTX 1050 Ti.
+- Detecta dinámicamente las capacidades del hardware y utiliza las aceleraciones compatibles. Ofrece selección de dispositivo `automática`, `CUDA` o `CPU` e informa claramente cuando un componente opere en CPU en lugar de GPU.
+- Mantén configurables la precisión numérica, la resolución de inferencia, el tamaño de lote y los demás parámetros de rendimiento. Evita límites permanentes de rendimiento derivados del hardware de desarrollo.
 - Mantén disponibles localmente los modelos y demás recursos requeridos para preservar la operación offline en producción.

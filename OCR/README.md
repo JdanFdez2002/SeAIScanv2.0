@@ -10,14 +10,31 @@ Desde la raíz del repositorio, con la instalación editable en la `.venv` compa
 
 La vista izquierda conserva el original. La derecha muestra las transformaciones de la foto activa y los polígonos del último reconocimiento. Cambiar el preprocesamiento invalida la lectura de esa foto. Cambiar los umbrales o el dispositivo invalida las lecturas de la galería. El laboratorio procesa la imagen activa, la selección, la galería o una partición en un hilo de trabajo.
 
+**Rotación automática** está desactivada al abrir el laboratorio. Desactivada, usa el ángulo manual, incluido 0°. Activada, aplica el preprocesamiento una vez y reconoce a 0°, 90°, 180° y 270° con la misma sesión del motor. El visor dibuja las regiones combinadas sobre la imagen original. Se incorpora una región por observación cuando el mismo texto y su ubicación coinciden entre orientaciones. Las lecturas distintas se conservan, junto con los textos, confianzas, polígonos y tiempos de cada orientación. Cambiar de modo permite volver a los resultados del otro modo.
+
+En modo automático, **Evaluación** compara las mismas fotos con la lectura de 0° del propio lote. La coincidencia exacta y la CER se calculan sobre el texto combinado. La búsqueda de códigos admite fragmentos de regiones consecutivas de una misma orientación. El CSV exporta el modo activo, la configuración, `orientaciones_json` y los resultados de 0° en columnas `base_*`. Al importar un CSV automático se puede volver a comparar sin inferencias.
+
 ## Instalación y operación offline
 
-La dependencia opcional `ocr` en `pyproject.toml` declara RapidOCR 3.10.0, OpenCV headless y la versión compartida de PyTorch. En una estación nueva, instala primero el PyTorch apropiado para su GPU siguiendo las instrucciones de Seguimiento. En el equipo de desarrollo se reutiliza PyTorch 2.15.0+cu132. El paquete RapidOCR admite NumPy desde 1.19.5 hasta antes de 3 y OpenCV headless desde 4.5.1.48. Las dependencias auxiliares se resuelven con pip. [Instalación CUDA del proyecto](../Seguimiento/README.md)
+Elige una sola opción de instalación según la GPU y el controlador. Cada opción fija las ruedas CUDA compatibles en la `.venv` compartida. [Versiones oficiales de PyTorch](https://pytorch.org/get-started/previous-versions/)
 
-Durante el aprovisionamiento con red, desde la raíz:
+| Equipo | PyTorch | TorchVision | CUDA | Extras |
+| --- | --- | --- | --- | --- |
+| RTX 5050 del proyecto | `2.15.0+cu132` | `0.29.2+cu132` | 13.2 | `ocr,seguimiento` |
+| GTX 1050 Ti temporal | `2.14.1+cu126` | `0.29.1+cu126` | 12.6 | `cuda126` |
+
+Para preparar una `.venv` nueva con red, ejecuta solo la línea que corresponda desde la raíz. El extra `cuda126` incluye OCR y Seguimiento.
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -e ".[ocr]"
+# RTX 5050
+.\.venv\Scripts\python.exe -m pip install --extra-index-url https://download.pytorch.org/whl/cu132 -e ".[ocr,seguimiento]"
+# GTX 1050 Ti
+.\.venv\Scripts\python.exe -m pip install --extra-index-url https://download.pytorch.org/whl/cu126 -e ".[cuda126]"
+```
+
+Para aprovisionar los modelos locales en cualquiera de los dos equipos:
+
+```powershell
 .\.venv\Scripts\python.exe -m OCR.descargar_modelos
 ```
 
@@ -45,13 +62,14 @@ for lectura in motor.procesar_coleccion(captura):  # CaptureResult
 
 ## Etiquetado y evaluación
 
-Introduce el código verdadero en la pestaña **Dataset**. Cada edición guarda código, dificultad, legibilidad y partición en `Datos/OCR/etiquetas.sqlite3`, asociados a la ruta absoluta de la foto. La asignación inicial es Desarrollo. Marca manualmente las fotos reservadas como Evaluación antes de ajustar los parámetros con Desarrollo. Los resultados OCR duran la sesión y pueden conservarse mediante **Exportar resultados CSV**.
+En **Dataset**, escribe el código principal y, si corresponde, un código por línea en **Códigos adicionales**. Cada edición guarda la referencia, dificultad, legibilidad y partición en `Datos/OCR/etiquetas.sqlite3`, asociadas a la ruta absoluta de la foto. La base admite las etiquetas de un solo código. La asignación inicial es Desarrollo. Marca manualmente las fotos reservadas como Evaluación antes de ajustar los parámetros con Desarrollo. Las referencias se usan únicamente en la evaluación.
 
-La unidad de evaluación es una fotografía. Se compara la lectura completa con la referencia carácter por carácter, incluyendo espacios, mayúsculas y separadores entre regiones. Cada partición tiene sus propios contadores:
+La exactitud y la CER conservan la comparación de la lectura completa con el código principal, incluyendo espacios, mayúsculas y separadores entre regiones. Las fotos pendientes, ilegibles, legibles sin código principal o con error se excluyen de esta comparación. En una foto marcada **Sin texto**, la referencia es vacía. El tiempo medio incluye todas las llamadas completadas del grupo.
 
-- La exactitud es el porcentaje de lecturas idénticas entre las fotos evaluables. Una foto marcada **Sin texto** tiene referencia vacía y una lectura no vacía cuenta como incorrecta.
-- La CER es la suma de distancias de Levenshtein dividida por la suma de caracteres de referencia. Incluye las inserciones en fotos sin texto. Cuando el denominador es cero se muestra un guion.
-- Una referencia no vacía con lectura vacía cuenta como **Ausente**. Una lectura no vacía distinta cuenta como **Incorrecta**.
-- Las fotos pendientes, ilegibles, legibles sin código o con error se excluyen de los indicadores de exactitud y CER. El tiempo medio incluye todas las llamadas completadas de la partición.
+La evaluación por códigos ignora mayúsculas y espacios y conserva los demás caracteres. Busca el código entero dentro de la lectura, incluso si está dividido entre regiones consecutivas. La foto es **Completa** si aparecen todos los códigos, **Parcial** si aparece alguno, **Incorrecta** si hay lectura pero ningún código coincide, y **Ausente** si la lectura está vacía y se esperaba un código. En una foto **Sin texto**, una lectura vacía cuenta como completa y cualquier texto cuenta como incorrecto. El porcentaje de códigos reconocidos usa como denominador los códigos esperados.
 
-El CSV UTF-8 incluye una fila por foto, su estado, referencia, lectura, regiones y confianzas, ajustes, dispositivo efectivo, tiempo y métricas de su partición. El destino predeterminado es `Datos/OCR/evaluacion.ocr.csv`. Los archivos `*.ocr.csv`, modelos locales, etiquetas y datasets están excluidos de Git.
+En **Evaluación**, los filtros por partición, dificultad y resultado afectan a la lista, los resúmenes y **Exportar CSV**. Los resúmenes muestran el total filtrado y el desglose por partición y dificultad. Abre una foto de la lista con doble clic para seleccionarla en la galería. **Dataset** muestra sus códigos reconocidos y omitidos.
+
+**Importar CSV** recalcula los indicadores con las lecturas, regiones y tiempos guardados. Admite exportaciones anteriores y puede evaluar filas aunque la fotografía original ya no esté en el mismo equipo. Se usan las etiquetas de SQLite cuando existen en la ruta registrada y las del CSV para las demás fotos. Editar una etiqueta recalcula los indicadores de inmediato.
+
+El CSV UTF-8 incluye una fila por foto filtrada, sus referencias y resultados, regiones y confianzas, ajustes, dispositivo efectivo, tiempo, y métricas por partición y dificultad. El destino predeterminado es `Datos/OCR/evaluacion.ocr.csv`. Los CSV `*.ocr.csv`, modelos OCR, etiquetas y datasets están excluidos de Git.
