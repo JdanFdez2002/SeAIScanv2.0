@@ -1,0 +1,200 @@
+"""Integración síncrona de fotografías locales, sin dependencias de interfaz."""
+from dataclasses import dataclass, replace
+from pathlib import Path
+from time import perf_counter
+from typing import TYPE_CHECKING
+
+from Compartido.ocr import ResultadoOCR
+from Compartido.seguimiento import Detection
+from OCR.imagenes import AjustesImagen, leer
+from OCR.rotaciones import combinar_regiones, coordenadas_originales
+
+if TYPE_CHECKING:
+    from Captura.motor import CaptureEngine
+    from Configuracion.captura import CaptureSettings
+    from OCR.motor import MotorRapidOCR
+
+
+ORIGINAL, RECORTES, COMPARATIVO = "Original", "YOLO + OCR", "Comparativo"
+METODOS = (ORIGINAL, RECORTES, COMPARATIVO)
+
+
+@dataclass(frozen=True)
+class LecturaRecorte:
+    archivo: str
+    limites: tuple[int, int, int, int]
+    deteccion: Detection | None
+    resultado: ResultadoOCR | None
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class ResultadoRecortes(ResultadoOCR):
+    recortes: tuple[LecturaRecorte, ...]
+
+
+@dataclass(frozen=True)
+class ProcesamientoFoto:
+    original: ResultadoOCR | None = None
+    recortes: ResultadoRecortes | None = None
+    error_original: str = ""
+    error_recortes: str = ""
+    segundos_deteccion: float | None = None
+    dispositivo_yolo: str = ""
+    segundos_total: float | None = None
+    respaldo: bool = False
+    coordenadas_originales: bool = True
+    segundos_ocr: float | None = None
+    dispositivo_yolo_solicitado: str = ""
+    fp16_yolo_solicitado: bool | None = None
+    segundos_captura: float | None = None
+
+
+def trasladar(regiones, izquierda, arriba):
+    if not izquierda and not arriba:
+        return regiones
+    return tuple(replace(r, puntos=tuple((x + izquierda, y + arriba) for x, y in r.puntos))
+                 for r in regiones)
+
+
+class _MedidorDeteccion:
+    def __init__(self, detector):
+        self.detector = detector
+        self.segundos = None
+
+    def detect_photo(self, pixels, *, confidence, inference_size):
+        inicio = perf_counter()
+        try:
+            return self.detector.detect_photo(pixels, confidence=confidence, inference_size=inference_size)
+        finally:
+            self.segundos = perf_counter() - inicio
+
+
+class CoordinadorOCR:
+    """Reutiliza OCR y, si se aporta, el motor de Captura de la sesión."""
+
+    def __init__(self, motor: "MotorRapidOCR", captura: "CaptureEngine | None" = None):
+        self.motor = motor
+        self.captura = captura
+        self._medidor = None
+        self._preferencias_yolo = None
+
+    def _abrir_captura(self):
+        if self.captura is None:
+            from Captura.motor import CaptureEngine
+            from Configuracion.seguimiento import load_tracking_settings
+            from Seguimiento.detector import Detector
+
+            preferencias = load_tracking_settings()
+            detector = Detector()
+            try:
+                detector.configure(preferencias)
+                medidor = _MedidorDeteccion(detector)
+                self.captura = CaptureEngine(medidor)
+            except Exception:
+                detector.close()
+                raise
+            self._medidor = medidor
+            self._preferencias_yolo = preferencias
+        return self.captura
+
+    def cerrar(self):
+        if self._medidor is not None:
+            self._medidor.detector.close()
+            self._medidor = None
+            self.captura = None
+            self._preferencias_yolo = None
+
+    def _leer(self, pixels, ajustes, automatica, izquierda=0, arriba=0):
+        if automatica:
+            preparada = replace(ajustes, grados=0).aplicar(pixels)
+            resultado = self.motor.procesar_rotaciones(preparada, forma_original=pixels.shape)
+            orientaciones = tuple(replace(o, regiones=trasladar(o.regiones, izquierda, arriba))
+                                  for o in resultado.orientaciones)
+            return replace(resultado, regiones=trasladar(resultado.regiones, izquierda, arriba),
+                           orientaciones=orientaciones)
+
+        preparada = ajustes.aplicar(pixels)
+        resultado = self.motor.procesar(preparada)
+        forma = preparada.shape[:2]
+        if ajustes.grados in (90, 270):
+            forma = forma[::-1]
+        regiones = coordenadas_originales(resultado.regiones, ajustes.grados, forma, pixels.shape)
+        return replace(resultado, regiones=trasladar(regiones, izquierda, arriba))
+
+    def procesar(self, ruta: str | Path, metodo: str, ajustes: AjustesImagen, *,
+                 automatica: bool = False, captura: "CaptureSettings | None" = None) -> ProcesamientoFoto:
+        if metodo not in METODOS:
+            raise ValueError(f"Método OCR desconocido: {metodo}")
+        inicio = perf_counter()
+        original = None
+        resultado_recortes = None
+        error_original = error_recortes = dispositivo = ""
+        deteccion = segundos_captura = None
+        respaldo = False
+        segundos_ocr = 0.0
+        foto = lote = None
+        if metodo != ORIGINAL:
+            try:
+                from Captura.motor import load_photo
+                from Configuracion.captura import load_capture_settings
+
+                foto = load_photo(ruta)
+                motor_captura = self._abrir_captura()
+                configuracion = captura or load_capture_settings()
+                if self._medidor is not None:
+                    self._medidor.segundos = None
+                inicio_captura = perf_counter()
+                try:
+                    lote = motor_captura.detect(foto, configuracion)
+                finally:
+                    segundos_captura = perf_counter() - inicio_captura
+                    if self._medidor is not None:
+                        deteccion = self._medidor.segundos
+                dispositivo = lote.device
+                respaldo = not lote.detections
+            except Exception as exc:
+                lote = None
+                error_recortes = str(exc) or type(exc).__name__
+
+        if metodo != RECORTES:
+            try:
+                original = self._leer(foto.pixels if foto is not None else leer(ruta), ajustes, automatica)
+                segundos_ocr += original.segundos
+            except Exception as exc:
+                error_original = str(exc) or type(exc).__name__
+
+        if lote is not None:
+            recortes = []
+            lectura_completa = original
+            for imagen in lote.prepared_images:
+                izquierda, arriba, derecha, abajo = imagen.crop_bounds
+                lectura = None
+                error = ""
+                try:
+                    if lectura_completa is not None and imagen.pixels is foto.pixels:
+                        lectura = lectura_completa
+                    else:
+                        lectura = self._leer(imagen.pixels, ajustes, automatica, izquierda, arriba)
+                        segundos_ocr += lectura.segundos
+                        if imagen.pixels is foto.pixels:
+                            lectura_completa = lectura
+                except Exception as exc:
+                    error = str(exc) or type(exc).__name__
+                recortes.append(LecturaRecorte(str(foto.source_path or ruta),
+                                               (izquierda, arriba, derecha, abajo),
+                                               imagen.detection, lectura, error))
+            validos = [r.resultado for r in recortes if r.resultado is not None]
+            if not validos:
+                error_recortes = " · ".join(f"Recorte {i}: {r.error}" for i, r in enumerate(recortes, 1))
+            resultado_recortes = ResultadoRecortes(combinar_regiones(r.regiones for r in validos),
+                                                  sum(r.segundos for r in validos),
+                                                  validos[0].dispositivo if validos else "",
+                                                  tuple(recortes))
+        preferencias = self._preferencias_yolo if metodo != ORIGINAL else None
+        return ProcesamientoFoto(original=original, recortes=resultado_recortes, error_original=error_original,
+                                 error_recortes=error_recortes, segundos_deteccion=deteccion,
+                                 dispositivo_yolo=dispositivo, segundos_total=perf_counter() - inicio,
+                                 respaldo=respaldo, segundos_ocr=segundos_ocr, segundos_captura=segundos_captura,
+                                 dispositivo_yolo_solicitado=preferencias.device if preferencias else "",
+                                 fp16_yolo_solicitado=preferencias.fp16 if preferencias else None)

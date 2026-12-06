@@ -60,17 +60,21 @@ def normalizar_caja(texto: str) -> str:
 
 
 def combinar(orientaciones):
+    return combinar_regiones(o.regiones for o in orientaciones)
+
+
+def combinar_regiones(grupos):
     por_texto = {}
     combinadas = []
-    for lectura in orientaciones:
-        for region in lectura.regiones:
+    for indice, regiones in enumerate(grupos):
+        for region in regiones:
             texto = "".join(normalizar_caja(region.texto).split())
             xs, ys = zip(*region.puntos)
             caja = min(xs), min(ys), max(xs), max(ys)
             anteriores = por_texto.setdefault(texto, [])
-            if any(grados != lectura.grados and solapan(caja, otra) for grados, otra in anteriores):
+            if any(otro != indice and solapan(caja, anterior) for otro, anterior in anteriores):
                 continue
-            anteriores.append((lectura.grados, caja))
+            anteriores.append((indice, caja))
             combinadas.append(region)
     return tuple(combinadas)
 

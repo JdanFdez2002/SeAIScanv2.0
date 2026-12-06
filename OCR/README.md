@@ -8,11 +8,23 @@ Desde la raíz del repositorio, con la instalación editable en la `.venv` compa
 
 **Abrir imágenes** admite selección múltiple. **Abrir carpeta** incorpora las imágenes de sus subcarpetas, incluidas las colecciones PNG exportadas por Captura. **Abrir DatasetOCR** abre la carpeta hermana `../DatasetOCR/`. Las flechas recorren la galería y Ctrl o Mayús permiten seleccionar varias fotos. Usa la rueda para ampliar y arrastra la imagen para desplazarte.
 
-La vista izquierda conserva el original. La derecha muestra las transformaciones de la foto activa y los polígonos del último reconocimiento. Cambiar el preprocesamiento invalida la lectura de esa foto. Cambiar los umbrales o el dispositivo invalida las lecturas de la galería. El laboratorio procesa la imagen activa, la selección, la galería o una partición en un hilo de trabajo.
+El laboratorio procesa la imagen activa, la selección, la galería o una partición en un hilo de trabajo. Los cambios de configuración se aplican al siguiente procesamiento. Las lecturas de la sesión conservan los ajustes con los que se obtuvieron y se guardan por método y modo de rotación.
+
+## Métodos de reconocimiento
+
+- **Original** ejecuta OCR sobre la foto completa y es el modo inicial. Se puede usar con los recursos OCR locales aunque falte `Modelos/weights.pt`.
+- **YOLO + OCR** usa Captura sobre la fotografía local, procesa cada imagen de `prepared_images` y combina las lecturas. Si no hay detecciones, usa la foto completa y lo indica en el resultado.
+- **Comparativo** ejecuta ambos métodos sobre la misma foto. Si YOLO no detecta candidatos, se reutiliza la pasada OCR de la foto completa.
+
+En **Reconocimiento** puedes cambiar la confianza de YOLO, la resolución de inferencia y el margen por lado. El laboratorio comparte estos ajustes con Captura mediante `Configuracion/local.captura.json`. YOLO usa el dispositivo y la preferencia de precisión de Seguimiento. La vista izquierda dibuja las detecciones sobre el original. En **Inspeccionar** se puede ver el resultado combinado, cada recorte con su lectura y, en el modo comparativo, el OCR directo. El panel muestra el tiempo de detección YOLO, el tiempo de detección y preparación de Captura, el tiempo OCR y el tiempo total.
+
+Cada recorte conserva su ruta de origen, sus límites y la clase, confianza y caja de YOLO. Los polígonos OCR exportados de las nuevas lecturas usan las coordenadas del original, incluidos los de cada rotación. Se eliminan observaciones repetidas entre recortes cuando coinciden el texto normalizado y la ubicación. La búsqueda de códigos puede reunir fragmentos dentro de una misma lectura de un recorte y orientación.
 
 **Rotación automática** está desactivada al abrir el laboratorio. Desactivada, usa el ángulo manual, incluido 0°. Activada, aplica el preprocesamiento una vez y reconoce a 0°, 90°, 180° y 270° con la misma sesión del motor. El visor dibuja las regiones combinadas sobre la imagen original. Se incorpora una región por observación cuando el mismo texto y su ubicación coinciden entre orientaciones. Las lecturas distintas se conservan, junto con los textos, confianzas, polígonos y tiempos de cada orientación. Cambiar de modo permite volver a los resultados del otro modo.
 
-En modo automático, **Evaluación** compara las mismas fotos con la lectura de 0° del propio lote. La coincidencia exacta y la CER se calculan sobre el texto combinado. La búsqueda de códigos admite fragmentos de regiones consecutivas de una misma orientación. El CSV exporta el modo activo, la configuración, `orientaciones_json` y los resultados de 0° en columnas `base_*`. Al importar un CSV automático se puede volver a comparar sin inferencias.
+En **Original** con rotación automática, **Evaluación** compara las mismas fotos con la lectura de 0° del propio lote, exportada en columnas `base_*`. En **Comparativo** los resúmenes usan las fotos con ambos métodos completados. El filtro **Efecto del recorte** identifica mejoras, pérdidas, resultados mixtos, casos sin cambio y respaldos a foto completa. Si se reconocen los mismos códigos, el efecto se decide por la distancia de edición cuando está disponible. La coincidencia exacta y la CER usan el texto completo de cada método.
+
+El CSV registra el modo activo, los ajustes, los tiempos, el resultado Original en columnas `original_*` para el comparativo y el informe completo en `procesamiento_json`, con las lecturas por recorte y orientación. Se pueden reimportar los informes nuevos y los CSV anteriores para recalcular la evaluación sin inferencias.
 
 ## Instalación y operación offline
 
@@ -41,6 +53,8 @@ Para aprovisionar los modelos locales en cualquiera de los dos equipos:
 El descargador guarda el detector, el reconocedor y el diccionario multilingüe PP-OCRv6 Medium en `Modelos/OCR/`. Comprueba SHA-256 antes de colocar cada archivo. Para preparar una estación desconectada se puede copiar esa carpeta después de recrear la instalación de dependencias. El motor emplea rutas locales explícitas y comunica qué recurso falta. La rotación del laboratorio es manual. [Catálogo oficial de RapidAI](https://rapidai.github.io/RapidOCRDocs/main/en/model_list/)
 
 ## API pública
+
+`OCR.coordinador.CoordinadorOCR(motor, captura=None)` integra las operaciones de foto local sin PySide6. `procesar(ruta, metodo, ajustes, automatica=False, captura=None)` devuelve un `ProcesamientoFoto` con las lecturas, recortes y tiempos. Los métodos se declaran en `OCR.coordinador.METODOS`. El llamador debe ejecutar el coordinador en su trabajador cuando use una interfaz. El coordinador crea el detector únicamente al usar un método con YOLO. Si se aporta un `CaptureEngine` existente, usa el detector de ese motor. El llamador administra ese detector. `cerrar()` libera el detector creado por el coordinador.
 
 `Compartido.ocr.MotorOCR` define el protocolo que pueden consumir otros módulos sin importar PySide6. `OCR.motor.MotorRapidOCR(config=None, modelos=DIRECTORIO)` lo implementa. Conserva una instancia del motor durante la sesión para reutilizar los pesos. Las llamadas sobre la misma instancia se serializan.
 

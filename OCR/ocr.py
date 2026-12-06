@@ -10,13 +10,16 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from Configuracion.captura import CaptureSettings, load_capture_settings, save_capture_settings
 from Configuracion.ocr import ConfigOCR, cargar, guardar
+from Configuracion.seguimiento import INFERENCE_SIZES
+from OCR.coordinador import COMPARATIVO, METODOS, ORIGINAL, CoordinadorOCR, ProcesamientoFoto, trasladar
 from OCR.evaluacion import (
     DATOS, DIFICULTADES, ESTADOS, PARTICIONES, RESULTADOS_CODIGO, Etiqueta, Etiquetas,
-    evaluar, exportar, importar_lecturas, resumen,
+    efecto_recorte, evaluar, exportar, importar_lecturas, resumen,
 )
 from OCR.imagenes import AjustesImagen, leer
 from OCR.motor import MotorRapidOCR
@@ -34,7 +37,7 @@ class Visor(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setBackgroundBrush(QColor("#22292d"))
 
-    def mostrar(self, pixels, regiones=()):
+    def mostrar(self, pixels, regiones=(), detecciones=()):
         escena = self.scene()
         escena.clear()
         h, w = pixels.shape[:2]
@@ -45,6 +48,9 @@ class Visor(QGraphicsView):
         lapiz.setWidth(2)
         for region in regiones:
             escena.addPolygon(QPolygonF([QPointF(x, y) for x, y in region.puntos]), lapiz)
+        lapiz.setColor(QColor("#ffbf58"))
+        for d in detecciones:
+            escena.addRect(d.x1, d.y1, d.x2 - d.x1, d.y2 - d.y1, lapiz)
         escena.setSceneRect(0, 0, w, h)
         self.fitInView(escena.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
 
@@ -56,23 +62,21 @@ class Visor(QGraphicsView):
 class Lote(QThread):
     avance = Signal(object, object, str)
 
-    def __init__(self, motor, trabajos, automatica):
+    def __init__(self, coordinador, trabajos, automatica, metodo, captura):
         super().__init__()
-        self.motor = motor
+        self.coordinador = coordinador
         self.trabajos = trabajos
         self.automatica = automatica
+        self.metodo = metodo
+        self.captura = captura
 
     def run(self):
         for ruta, ajustes in self.trabajos:
             if self.isInterruptionRequested():
                 break
             try:
-                original = leer(ruta)
-                if self.automatica:
-                    preparada = replace(ajustes, grados=0).aplicar(original)
-                    resultado = self.motor.procesar_rotaciones(preparada, forma_original=original.shape)
-                else:
-                    resultado = self.motor.procesar(ajustes.aplicar(original))
+                resultado = self.coordinador.procesar(ruta, self.metodo, ajustes,
+                                                       automatica=self.automatica, captura=self.captura)
                 self.avance.emit(ruta, resultado, "")
             except Exception as exc:
                 self.avance.emit(ruta, None, str(exc) or type(exc).__name__)
@@ -92,6 +96,32 @@ def numero(minimo, maximo, inicial):
     return caja
 
 
+def ajustes_desde_campos(campos):
+    return AjustesImagen(
+        grados=int(campos["grados"] or 0), gris=str(campos["gris"]).lower() == "true",
+        contraste=float(campos["contraste"] or 1), nitidez=float(campos["nitidez"] or 0),
+        escala=float(campos["escala"] or 1), binaria=str(campos["binaria"]).lower() == "true")
+
+
+def regiones_en_vista(regiones, grados, original, preparada):
+    alto, ancho = preparada.shape[:2]
+    if grados in (90, 270):
+        alto, ancho = ancho, alto
+    sx, sy = ancho / original.shape[1], alto / original.shape[0]
+
+    def proyectar(x, y):
+        x, y = (x + 0.5) * sx - 0.5, (y + 0.5) * sy - 0.5
+        if grados == 90:
+            return alto - 1 - y, x
+        if grados == 180:
+            return ancho - 1 - x, alto - 1 - y
+        if grados == 270:
+            return y, ancho - 1 - x
+        return x, y
+
+    return tuple(replace(r, puntos=tuple(proyectar(x, y) for x, y in r.puntos)) for r in regiones)
+
+
 class Laboratorio(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -100,16 +130,23 @@ class Laboratorio(QMainWindow):
         self.etiquetas = Etiquetas()
         self.config = cargar()
         self.motor = None
+        self.coordinador = None
+        try:
+            self.captura_config = load_capture_settings()
+        except (OSError, ValueError) as exc:
+            self.captura_config = CaptureSettings()
+            self.statusBar().showMessage(f"Configuración de Captura: {exc}")
         self.lote = None
         self.cierre_pendiente = False
         self.ajustes = {}
         self.resultados = {}
         self.errores = {}
         self.etiquetas_importadas = {}
-        self.ajustes_importados = {}
+        self.ajustes_resultados = {}
         self.actual = None
         self.original = None
         self.cargando = False
+        self.informe_visible = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -147,6 +184,8 @@ class Laboratorio(QMainWindow):
         self.panel = QWidget()
         form = QFormLayout(self.panel)
         lateral.addTab(self.panel, "Reconocimiento")
+        self.metodo = opciones(METODOS)
+        form.addRow("Método", self.metodo)
         self.rotacion = opciones(["0", "90", "180", "270"])
         self.automatica = QCheckBox()
         form.addRow("Rotación automática", self.automatica)
@@ -165,6 +204,19 @@ class Laboratorio(QMainWindow):
         form.addRow("Dispositivo", self.dispositivo)
         form.addRow("Umbral reconocimiento", self.rec)
         form.addRow("Umbral detección", self.det)
+        self.confianza_yolo = QSpinBox()
+        self.confianza_yolo.setRange(1, 100)
+        self.confianza_yolo.setValue(self.captura_config.confidence)
+        self.resolucion_yolo = opciones(tuple(map(str, INFERENCE_SIZES)))
+        self.resolucion_yolo.setCurrentText(str(self.captura_config.inference_size))
+        self.margen_recorte = QSpinBox()
+        self.margen_recorte.setRange(0, 100)
+        self.margen_recorte.setValue(self.captura_config.margin)
+        form.addRow("Confianza YOLO (%)", self.confianza_yolo)
+        form.addRow("Resolución YOLO", self.resolucion_yolo)
+        form.addRow("Margen por lado (%)", self.margen_recorte)
+        self.inspeccion = QComboBox()
+        form.addRow("Inspeccionar", self.inspeccion)
         self.salida = QPlainTextEdit()
         self.salida.setReadOnly(True)
         form.addRow(self.salida)
@@ -201,8 +253,10 @@ class Laboratorio(QMainWindow):
             "particion": opciones(("Todas", *PARTICIONES)),
             "dificultad": opciones(("Todas", *DIFICULTADES)),
             "resultado_codigo": opciones(("Todos", *RESULTADOS_CODIGO)),
+            "efecto": opciones(("Todos", "Mejora", "Empeora", "Mixto", "Sin cambio", "Foto completa", "Sin evaluar")),
         }
-        for nombre, control in zip(("Partición", "Dificultad", "Resultado"), self.filtros.values(), strict=True):
+        for nombre, control in zip(("Partición", "Dificultad", "Resultado", "Efecto del recorte"),
+                                   self.filtros.values(), strict=True):
             filtros.addRow(nombre, control)
             control.currentTextChanged.connect(self.actualizar_metricas)
         self.metricas = QPlainTextEdit()
@@ -219,7 +273,12 @@ class Laboratorio(QMainWindow):
             acciones_csv.addWidget(boton)
 
         self.galeria.currentItemChanged.connect(self.seleccionar)
-        self.automatica.toggled.connect(self.cambiar_rotacion)
+        self.automatica.toggled.connect(self.cambiar_modo)
+        self.metodo.currentTextChanged.connect(self.cambiar_modo)
+        self.inspeccion.currentIndexChanged.connect(self.mostrar)
+        for senal in (self.confianza_yolo.valueChanged, self.resolucion_yolo.currentTextChanged,
+                      self.margen_recorte.valueChanged):
+            senal.connect(self.configurar_captura)
         for senal in (self.rotacion.currentTextChanged, self.gris.toggled, self.binaria.toggled,
                       self.contraste.valueChanged, self.nitidez.valueChanged, self.escala.valueChanged):
             senal.connect(self.editar_imagen)
@@ -228,7 +287,7 @@ class Laboratorio(QMainWindow):
         for senal in (self.codigo.textEdited, self.adicionales.textChanged, self.estado.currentTextChanged,
                       self.dificultad.currentTextChanged, self.particion.currentTextChanged):
             senal.connect(self.anotar)
-        self.actualizar_metricas()
+        self.cambiar_modo()
 
     def archivos(self):
         rutas, _ = QFileDialog.getOpenFileNames(self, "Abrir imágenes", "",
@@ -301,23 +360,30 @@ class Laboratorio(QMainWindow):
     def editar_imagen(self):
         if self.cargando or self.actual is None:
             return
-        anterior = self.ajustes[self.actual]
-        ajustes = AjustesImagen(int(self.rotacion.currentText()), self.gris.isChecked(),
+        self.ajustes[self.actual] = AjustesImagen(int(self.rotacion.currentText()), self.gris.isChecked(),
             self.contraste.value(), self.nitidez.value(), self.escala.value(), self.binaria.isChecked())
-        self.ajustes[self.actual] = ajustes
-        modos = (False,) if replace(anterior, grados=ajustes.grados) == ajustes else (False, True)
-        for automatica in modos:
-            clave = self.actual, automatica
-            self.resultados.pop(clave, None)
-            self.errores.pop(clave, None)
-            self.ajustes_importados.pop(clave, None)
+        self.mostrar()
+
+    def cambiar_modo(self):
+        metodo = self.metodo.currentText()
+        self.rotacion.setEnabled(not self.automatica.isChecked())
+        for control in (self.confianza_yolo, self.resolucion_yolo, self.margen_recorte):
+            control.setEnabled(metodo != ORIGINAL)
+        filtro = self.filtros["efecto"]
+        filtro.setEnabled(metodo == COMPARATIVO)
+        if metodo != COMPARATIVO:
+            filtro.setCurrentIndex(0)
         self.mostrar()
         self.actualizar_metricas()
 
-    def cambiar_rotacion(self, automatica):
-        self.rotacion.setEnabled(not automatica)
-        self.mostrar()
-        self.actualizar_metricas()
+    def configurar_captura(self):
+        self.captura_config = CaptureSettings(self.confianza_yolo.value(),
+                                              int(self.resolucion_yolo.currentText()),
+                                              self.margen_recorte.value())
+        try:
+            save_capture_settings(self.captura_config)
+        except OSError as exc:
+            self.statusBar().showMessage(f"No se pudo guardar la configuración de Captura: {exc}")
 
     def configurar(self):
         config = ConfigOCR(self.dispositivo.currentText(), self.rec.value(), self.det.value())
@@ -325,22 +391,78 @@ class Laboratorio(QMainWindow):
         if self.motor is not None:
             self.motor.configurar(config)
         self.config = config
-        self.resultados.clear()
-        self.errores.clear()
-        self.ajustes_importados.clear()
-        self.mostrar()
-        self.actualizar_metricas()
+    def clave(self, ruta):
+        return ruta, self.automatica.isChecked(), self.metodo.currentText()
 
     def mostrar(self):
-        automatica = self.automatica.isChecked()
-        clave = self.actual, automatica
-        resultado = self.resultados.get(clave)
+        clave = self.clave(self.actual)
+        automatica, metodo = clave[1:]
+        informe = self.resultados.get(clave)
+        recortes = informe.recortes.recortes if informe and informe.recortes else ()
+        if informe is not self.informe_visible:
+            self.informe_visible = informe
+            bloqueado = self.inspeccion.blockSignals(True)
+            self.inspeccion.clear()
+            if informe is not None:
+                self.inspeccion.addItem("Original" if metodo == ORIGINAL else "YOLO + OCR · combinado")
+                if metodo == COMPARATIVO:
+                    self.inspeccion.addItem("Original · OCR directo", -1)
+                for i, recorte in enumerate(recortes):
+                    d = recorte.deteccion
+                    titulo = f"{i + 1}. {d.label} · {d.confidence:.1%}" if d else "Foto completa · sin detecciones"
+                    self.inspeccion.addItem(titulo, i)
+            self.inspeccion.blockSignals(bloqueado)
+            self.inspeccion.setEnabled(self.inspeccion.count() > 1)
+
+        indice = self.inspeccion.currentData()
+        ver_original = metodo == ORIGINAL or indice == -1
+        recorte = recortes[indice] if indice is not None and indice >= 0 else None
+        resultado, error = None, self.errores.get(clave, "")
+        if informe is not None:
+            if recorte is not None:
+                resultado, error = recorte.resultado, recorte.error
+            elif ver_original:
+                resultado, error = informe.original, informe.error_original
+            else:
+                resultado, error = informe.recortes, informe.error_recortes
         regiones = resultado.regiones if resultado else ()
         if self.original is not None:
-            pixels = self.original if automatica else self.ajustes[self.actual].aplicar(self.original)
+            cajas = tuple(r.deteccion for r in recortes if r.deteccion is not None)
+            self.antes.mostrar(self.original, detecciones=cajas)
+            pixels = self.original
+            if recorte is not None:
+                x1, y1, x2, y2 = recorte.limites
+                alto, ancho = self.original.shape[:2]
+                if 0 <= x1 < x2 <= ancho and 0 <= y1 < y2 <= alto:
+                    pixels = self.original[y1:y2, x1:x2].copy()
+                    regiones = trasladar(regiones, -x1, -y1)
+            elif ver_original and not automatica:
+                campos = self.ajustes_resultados.get(clave)
+                ajustes = ajustes_desde_campos(campos) if informe and campos else self.ajustes[self.actual]
+                pixels = ajustes.aplicar(self.original)
+                if informe and informe.coordenadas_originales:
+                    regiones = regiones_en_vista(regiones, ajustes.grados, self.original, pixels)
             self.despues.mostrar(pixels, regiones)
+
+        lineas = []
+        if informe is not None:
+            if informe.segundos_deteccion is not None:
+                lineas.append(f"Detección YOLO · {informe.segundos_deteccion:.3f} s · {informe.dispositivo_yolo or '—'}")
+            if informe.segundos_captura is not None:
+                lineas.append(f"Detección y preparación · {informe.segundos_captura:.3f} s")
+            if informe.segundos_ocr is not None:
+                lineas.append(f"Reconocimiento total · {informe.segundos_ocr:.3f} s")
+            if informe.segundos_total is not None:
+                lineas.append(f"Procesamiento total · {informe.segundos_total:.3f} s")
+            if informe.respaldo:
+                lineas.append("Sin detecciones · se usó la foto completa")
+            if recorte is None and not ver_original:
+                lineas.extend(f"Recorte {i}: {r.error}" for i, r in enumerate(recortes, 1) if r.error)
+        if error:
+            lineas.append(error)
         if resultado:
-            lineas = [f"{resultado.dispositivo} · {resultado.segundos:.3f} s"]
+            if resultado.dispositivo:
+                lineas.append(f"OCR de la vista · {resultado.dispositivo} · {resultado.segundos:.3f} s")
             lineas.extend(f"{r.confianza:.1%}   {r.texto}" for r in regiones)
             if not regiones:
                 lineas.append("Sin lectura")
@@ -352,9 +474,7 @@ class Laboratorio(QMainWindow):
                         lineas.append(lectura.error)
                     elif not lectura.regiones:
                         lineas.append("Sin lectura")
-            self.salida.setPlainText("\n".join(lineas))
-        else:
-            self.salida.setPlainText(self.errores.get(clave, "Pendiente"))
+        self.salida.setPlainText("\n".join(lineas) or "Pendiente")
 
     def anotar(self):
         if self.actual is None or self.cargando:
@@ -368,10 +488,17 @@ class Laboratorio(QMainWindow):
         return self.etiquetas.leer(ruta, self.etiquetas_importadas.get(ruta))
 
     def fila(self, ruta):
-        clave = ruta, self.automatica.isChecked()
+        clave = self.clave(ruta)
+        metodo = clave[2]
         etiqueta = self.etiqueta(ruta)
-        resultado = self.resultados.get(clave)
-        fila = evaluar(ruta, etiqueta, resultado, self.errores.get(clave, ""))
+        informe = self.resultados.get(clave) or ProcesamientoFoto()
+        resultado = informe.original if metodo == ORIGINAL else informe.recortes
+        error = informe.error_original if metodo == ORIGINAL else informe.error_recortes
+        fila = evaluar(ruta, etiqueta, resultado, error or self.errores.get(clave, ""))
+        fila["efecto"] = "Sin evaluar"
+        if metodo == COMPARATIVO:
+            fila["original"] = evaluar(ruta, etiqueta, informe.original, informe.error_original)
+            fila["efecto"] = efecto_recorte(fila["original"], fila, informe.respaldo)
         if isinstance(resultado, ResultadoRotaciones):
             fila["base"] = evaluar(ruta, etiqueta, resultado.base, resultado.orientaciones[0].error)
         return fila
@@ -385,6 +512,11 @@ class Laboratorio(QMainWindow):
         filas = self.filtrar([self.fila(ruta) for ruta in self.ajustes])
         def bloque(titulo, grupo):
             texto = titulo + "\n" + resumen(grupo)
+            if self.metodo.currentText() == COMPARATIVO:
+                pares = [f for f in grupo if f["segundos"] is not None and not f["error"]
+                         and f["original"]["segundos"] is not None and not f["original"]["error"]]
+                texto = f"{titulo} · {len(pares)}/{len(grupo)} pares\nOriginal\n" + resumen(
+                    [f["original"] for f in pares]) + "\nYOLO + OCR\n" + resumen(pares)
             comparables = [f for f in grupo if "base" in f and not f["base"]["error"]]
             if comparables:
                 texto += ("\n\nComparación en las mismas fotos\n"
@@ -406,7 +538,8 @@ class Laboratorio(QMainWindow):
         self.fotos_evaluadas.clear()
         for fila in filas:
             ruta = Path(fila["archivo"])
-            item = QListWidgetItem(f'{ruta.name} · {fila["resultado_codigo"]}')
+            estado = fila["efecto"] if "original" in fila else fila["resultado_codigo"]
+            item = QListWidgetItem(f"{ruta.name} · {estado}")
             item.setToolTip(str(ruta))
             item.setData(Qt.ItemDataRole.UserRole, str(ruta))
             self.fotos_evaluadas.addItem(item)
@@ -416,6 +549,8 @@ class Laboratorio(QMainWindow):
     def mostrar_evaluacion(self, fila):
         lineas = [f'Evaluación por código: {fila["resultado_codigo"]}',
                   f'Coincidencia exacta: {fila["resultado"]}']
+        if "original" in fila:
+            lineas.insert(0, f'Efecto del recorte: {fila["efecto"]} · Original: {fila["original"]["resultado_codigo"]}')
         for campo, titulo in (("reconocidos_json", "Reconocidos"), ("omitidos_json", "Omitidos")):
             codigos = json.loads(fila[campo])
             if codigos:
@@ -446,7 +581,9 @@ class Laboratorio(QMainWindow):
             return
         if self.motor is None:
             self.motor = MotorRapidOCR(self.config)
-        self.lote = Lote(self.motor, [(ruta, self.ajustes[ruta]) for ruta in rutas], self.automatica.isChecked())
+            self.coordinador = CoordinadorOCR(self.motor)
+        self.lote = Lote(self.coordinador, [(ruta, self.ajustes[ruta]) for ruta in rutas],
+                         self.automatica.isChecked(), self.metodo.currentText(), self.captura_config)
         self.panel.setEnabled(False)
         self.progreso = 0
         self.total = len(rutas)
@@ -457,15 +594,18 @@ class Laboratorio(QMainWindow):
 
     def recibir(self, ruta, resultado, error):
         self.progreso += 1
-        automatica = self.lote.automatica
-        clave = ruta, automatica
+        automatica, metodo = self.lote.automatica, self.lote.metodo
+        clave = ruta, automatica, metodo
         self.resultados[clave] = resultado
         self.errores[clave] = error
-        self.ajustes_importados[clave] = self.ajustes_csv(ruta, automatica)
+        self.ajustes_resultados[clave] = self.ajustes_csv(ruta, automatica, metodo)
         if ruta == self.actual:
             self.mostrar()
-        self.actualizar_metricas()
-        self.statusBar().showMessage(f"Procesadas {self.progreso}/{self.total} · {ruta.name} {error}")
+            self.mostrar_evaluacion(self.fila(ruta))
+        detalle = error
+        if resultado is not None:
+            detalle = " · ".join(e for e in (resultado.error_original, resultado.error_recortes) if e)
+        self.statusBar().showMessage(f"Procesadas {self.progreso}/{self.total} · {ruta.name} {detalle}")
 
     def terminar(self):
         self.panel.setEnabled(True)
@@ -473,6 +613,8 @@ class Laboratorio(QMainWindow):
         self.lote = None
         if self.cierre_pendiente:
             self.close()
+        else:
+            self.actualizar_metricas()
 
     def importar_csv(self):
         if self.lote is not None:
@@ -484,46 +626,54 @@ class Laboratorio(QMainWindow):
         try:
             lecturas = importar_lecturas(Path(ruta))
             nuevas = {foto: lectura for foto, lectura in lecturas.items()
-                      if lectura.resultado is not None or lectura.error or foto not in self.ajustes}
+                      if lectura.procesamiento is not None or lectura.resultado is not None
+                      or lectura.error or foto not in self.ajustes}
             preprocesamiento = {}
             for foto, lectura in nuevas.items():
                 campos = lectura.ajustes
-                ajustes = AjustesImagen(
-                    grados=int(campos["grados"] or 0), gris=campos["gris"].lower() == "true",
-                    contraste=float(campos["contraste"] or 1), nitidez=float(campos["nitidez"] or 0),
-                    escala=float(campos["escala"] or 1), binaria=campos["binaria"].lower() == "true")
+                ajustes = ajustes_desde_campos(campos)
                 if (ajustes.grados not in (0, 90, 180, 270) or not 0.1 <= ajustes.contraste <= 3
                         or not 0 <= ajustes.nitidez <= 3 or not 0.25 <= ajustes.escala <= 3):
                     raise ValueError(f"Ajustes de imagen fuera de rango para {foto}.")
-                preprocesamiento[foto] = ajustes
+                if foto not in self.ajustes:
+                    preprocesamiento[foto] = ajustes
         except (OSError, ValueError, OverflowError) as exc:
             QMessageBox.warning(self, "Importar CSV", str(exc))
             return
         self.etiquetas_importadas.update({foto: lectura.etiqueta for foto, lectura in lecturas.items()})
         for foto, lectura in nuevas.items():
             automatica = lectura.ajustes["rotacion_automatica"].lower() == "true"
-            clave = foto, automatica
-            self.resultados[clave] = lectura.resultado
+            metodo = lectura.ajustes["metodo"] or ORIGINAL
+            clave = foto, automatica, metodo
+            informe = lectura.procesamiento
+            if informe is None and lectura.resultado is not None:
+                informe = ProcesamientoFoto(original=lectura.resultado, coordenadas_originales=automatica)
+            self.resultados[clave] = informe
             self.errores[clave] = lectura.error
-            self.ajustes_importados[clave] = lectura.ajustes
-            if automatica and foto in self.ajustes:
-                preprocesamiento.pop(foto)
+            self.ajustes_resultados[clave] = dict(lectura.ajustes, metodo=metodo)
         self.agregar(lecturas)
         self.ajustes.update(preprocesamiento)
-        modos = {l.ajustes["rotacion_automatica"].lower() == "true" for l in lecturas.values()}
+        modos = {(l.ajustes["rotacion_automatica"].lower() == "true", l.ajustes["metodo"] or ORIGINAL)
+                 for l in lecturas.values()}
         if len(modos) == 1:
-            self.automatica.setChecked(modos.pop())
+            automatica, metodo = modos.pop()
+            self.automatica.setChecked(automatica)
+            self.metodo.setCurrentText(metodo)
         self.seleccionar(self.galeria.currentItem(), None)
         self.actualizar_metricas()
         self.statusBar().showMessage(f"Importadas {len(lecturas)} filas para evaluación.")
 
-    def ajustes_csv(self, ruta, automatica):
+    def ajustes_csv(self, ruta, automatica, metodo):
         ajustes = asdict(self.ajustes[ruta])
         if automatica:
             ajustes["grados"] = 0
+        captura = self.captura_config if metodo != ORIGINAL else None
         return dict(ajustes, dispositivo_solicitado=self.config.dispositivo,
                     umbral_deteccion=self.config.deteccion, umbral_reconocimiento=self.config.reconocimiento,
-                    rotacion_automatica=automatica)
+                    rotacion_automatica=automatica, metodo=metodo,
+                    confianza_yolo=captura.confidence if captura else "",
+                    resolucion_yolo=captura.inference_size if captura else "",
+                    margen_recorte=captura.margin if captura else "")
 
     def csv(self):
         filas = self.filtrar([self.fila(ruta) for ruta in self.ajustes])
@@ -540,9 +690,19 @@ class Laboratorio(QMainWindow):
                     return
             for fila in filas:
                 ruta_imagen = Path(fila["archivo"])
-                automatica = self.automatica.isChecked()
-                clave = ruta_imagen, automatica
-                resultado = self.resultados.get(clave)
+                clave = self.clave(ruta_imagen)
+                automatica, metodo = clave[1:]
+                informe = self.resultados.get(clave)
+                resultado = None
+                if informe is not None:
+                    resultado = informe.original if metodo == ORIGINAL else informe.recortes
+                fila["procesamiento_json"] = json.dumps(asdict(informe), ensure_ascii=False) if informe else ""
+                fila["segundos_deteccion_yolo"] = informe.segundos_deteccion if informe else None
+                fila["segundos_deteccion_recorte"] = informe.segundos_captura if informe else None
+                fila["segundos_ocr_total"] = informe.segundos_ocr if informe else None
+                fila["segundos_total"] = informe.segundos_total if informe else None
+                fila["foto_completa_sin_detecciones"] = informe.respaldo if informe else None
+                fila["dispositivo_yolo"] = informe.dispositivo_yolo if informe else ""
                 fila["regiones_json"] = json.dumps(
                     [asdict(r) for r in resultado.regiones], ensure_ascii=False) if resultado is not None else ""
                 fila["orientaciones_json"] = ""
@@ -550,12 +710,15 @@ class Laboratorio(QMainWindow):
                     fila["orientaciones_json"] = json.dumps(
                         [asdict(o) for o in resultado.orientaciones], ensure_ascii=False)
                 base = fila.pop("base", {})
-                for campo in ("lectura", "resultado", "resultado_codigo", "ediciones", "segundos",
-                              "codigos_reconocidos", "reconocidos_json", "omitidos_json", "error"):
-                    fila[f"base_{campo}"] = base.get(campo, "")
-                ajustes = self.ajustes_importados.get(clave)
+                original = fila.pop("original", {})
+                campos = ("lectura", "resultado", "resultado_codigo", "ediciones", "segundos",
+                          "codigos_reconocidos", "reconocidos_json", "omitidos_json", "error")
+                for prefijo, evaluacion in (("base", base), ("original", original)):
+                    for campo in campos:
+                        fila[f"{prefijo}_{campo}"] = evaluacion.get(campo, "")
+                ajustes = self.ajustes_resultados.get(clave)
                 if ajustes is None:
-                    ajustes = self.ajustes_csv(ruta_imagen, automatica)
+                    ajustes = self.ajustes_csv(ruta_imagen, automatica, metodo)
                 fila.update(ajustes)
             try:
                 exportar(destino, filas)
@@ -572,6 +735,8 @@ class Laboratorio(QMainWindow):
             evento.ignore()
             return
         self.etiquetas.db.close()
+        if self.coordinador is not None:
+            self.coordinador.cerrar()
         super().closeEvent(evento)
 
 

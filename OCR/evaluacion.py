@@ -2,10 +2,13 @@ import csv
 import json
 import re
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from Compartido.ocr import RegionOCR, ResultadoOCR
+from Compartido.seguimiento import Detection
+from OCR.coordinador import METODOS, ORIGINAL, LecturaRecorte, ProcesamientoFoto, ResultadoRecortes
 from OCR.rotaciones import ORIENTACIONES, LecturaOrientada, ResultadoRotaciones, normalizar_caja
 
 DATOS = Path(__file__).resolve().parents[1] / "Datos" / "OCR"
@@ -31,6 +34,7 @@ class LecturaImportada:
     resultado: ResultadoOCR | None
     error: str
     ajustes: dict[str, str]
+    procesamiento: ProcesamientoFoto | None = None
 
 
 class Etiquetas:
@@ -56,6 +60,15 @@ class Etiquetas:
                              etiqueta.particion, json.dumps(etiqueta.adicionales, ensure_ascii=False)))
 
 
+def textos_por_lectura(resultado):
+    if isinstance(resultado, ResultadoRecortes):
+        return tuple(texto for r in resultado.recortes if r.resultado is not None
+                     for texto in textos_por_lectura(r.resultado))
+    if isinstance(resultado, ResultadoRotaciones):
+        return tuple(o.resultado(resultado.dispositivo).texto for o in resultado.orientaciones if not o.error)
+    return (resultado.texto,)
+
+
 def evaluar_codigos(etiqueta: Etiqueta, resultado: ResultadoOCR | None, estado_exacto: str):
     codigos = {}
     if etiqueta.estado == "Legible":
@@ -67,10 +80,7 @@ def evaluar_codigos(etiqueta: Etiqueta, resultado: ResultadoOCR | None, estado_e
         return estado_exacto, [], [], None
     # ResultadoOCR.texto separa las regiones consecutivas con saltos de línea.
     lectura = normalizar_caja(resultado.texto)
-    lecturas = (lectura,)
-    if isinstance(resultado, ResultadoRotaciones):
-        lecturas = tuple(normalizar_caja(o.resultado(resultado.dispositivo).texto)
-                         for o in resultado.orientaciones)
+    lecturas = tuple(normalizar_caja(texto) for texto in textos_por_lectura(resultado))
     if etiqueta.estado == "Sin texto":
         return ("Incorrecto" if lectura.strip() else "Completo"), [], [], 0
     if not codigos:
@@ -154,6 +164,27 @@ def metricas(filas):
                 codigos_reconocidos_pct=100 * reconocidos / esperados if esperados else None)
 
 
+def efecto_recorte(original, recortes, respaldo):
+    if respaldo and not original["error"] and not recortes["error"]:
+        return "Foto completa"
+    if original["codigos_evaluados"] is None or recortes["codigos_evaluados"] is None:
+        return "Sin evaluar"
+    antes = set(json.loads(original["reconocidos_json"]))
+    despues = set(json.loads(recortes["reconocidos_json"]))
+    if despues - antes and antes - despues:
+        return "Mixto"
+    if despues - antes:
+        return "Mejora"
+    if antes - despues:
+        return "Empeora"
+    if original["ediciones"] is not None and recortes["ediciones"] is not None:
+        if recortes["ediciones"] < original["ediciones"]:
+            return "Mejora"
+        if recortes["ediciones"] > original["ediciones"]:
+            return "Empeora"
+    return "Sin cambio"
+
+
 def resumen(filas):
     m = metricas(filas)
     def formato(clave, unidad):
@@ -182,7 +213,7 @@ def exportar(ruta, filas):
 
 CAMPOS_AJUSTES = ("grados", "gris", "contraste", "nitidez", "escala", "binaria",
                   "dispositivo_solicitado", "umbral_deteccion", "umbral_reconocimiento",
-                  "rotacion_automatica")
+                  "rotacion_automatica", "metodo", "confianza_yolo", "resolucion_yolo", "margen_recorte")
 
 
 def regiones_csv(datos):
@@ -190,9 +221,42 @@ def regiones_csv(datos):
                            tuple(tuple(p) for p in r["puntos"])) for r in datos)
 
 
+def orientaciones_csv(datos):
+    orientaciones = tuple(LecturaOrientada(int(o["grados"]), regiones_csv(o["regiones"]),
+                                         float(o["segundos"]), o.get("error", "")) for o in datos)
+    if tuple(o.grados for o in orientaciones) != ORIENTACIONES:
+        raise ValueError("El CSV debe incluir las cuatro orientaciones.")
+    return orientaciones
+
+
+def resultado_csv(datos):
+    if datos is None:
+        return None
+    campos = regiones_csv(datos["regiones"]), float(datos["segundos"]), datos["dispositivo"]
+    if "orientaciones" in datos:
+        return ResultadoRotaciones(*campos, orientaciones_csv(datos["orientaciones"]))
+    if "recortes" in datos:
+        recortes = tuple(LecturaRecorte(r["archivo"], tuple(r["limites"]),
+                                        Detection(**r["deteccion"]) if r["deteccion"] is not None else None,
+                                        resultado_csv(r["resultado"]), r["error"]) for r in datos["recortes"])
+        return ResultadoRecortes(*campos, recortes)
+    return ResultadoOCR(*campos)
+
+
+@contextmanager
+def abrir_csv(ruta):
+    with ruta.open(newline="", encoding="utf-8-sig") as archivo:
+        limite = csv.field_size_limit()
+        try:
+            csv.field_size_limit(max(limite, ruta.stat().st_size))
+            yield archivo
+        finally:
+            csv.field_size_limit(limite)
+
+
 def importar_lecturas(ruta: Path):
     lecturas = {}
-    with ruta.open(newline="", encoding="utf-8-sig") as archivo:
+    with abrir_csv(ruta) as archivo:
         lector = csv.DictReader(archivo)
         requeridos = {"archivo", "particion", "dificultad", "estado", "referencia",
                      "lectura", "regiones_json", "segundos", "dispositivo", "error"}
@@ -210,24 +274,30 @@ def importar_lecturas(ruta: Path):
                     raise ValueError("Los códigos adicionales deben ser una lista de textos.")
                 etiqueta = Etiqueta(fila["referencia"], fila["dificultad"], fila["estado"],
                                     fila["particion"], tuple(adicionales))
+                metodo = fila.get("metodo") or ORIGINAL
+                if metodo not in METODOS:
+                    raise ValueError(f"Método OCR desconocido: {metodo}.")
                 resultado = None
-                if fila["segundos"] and not fila["error"]:
+                if fila["segundos"] and not fila["error"] and not fila.get("procesamiento_json"):
                     regiones = regiones_csv(json.loads(fila["regiones_json"] or "[]"))
                     segundos, dispositivo = float(fila["segundos"]), fila["dispositivo"]
                     if (fila.get("rotacion_automatica") or "").lower() == "true":
-                        orientaciones = tuple(LecturaOrientada(int(o["grados"]), regiones_csv(o["regiones"]),
-                                                               float(o["segundos"]), o.get("error", ""))
-                                              for o in json.loads(fila.get("orientaciones_json") or "[]"))
-                        if tuple(o.grados for o in orientaciones) != ORIENTACIONES:
-                            raise ValueError("El CSV debe incluir las cuatro orientaciones.")
+                        orientaciones = orientaciones_csv(json.loads(fila.get("orientaciones_json") or "[]"))
                         resultado = ResultadoRotaciones(regiones, segundos, dispositivo, orientaciones)
                     else:
                         resultado = ResultadoOCR(regiones, segundos, dispositivo)
+                procesamiento = None
+                if fila.get("procesamiento_json"):
+                    datos = json.loads(fila["procesamiento_json"])
+                    datos["original"] = resultado_csv(datos["original"])
+                    datos["recortes"] = resultado_csv(datos["recortes"])
+                    procesamiento = ProcesamientoFoto(**datos)
+                    resultado = procesamiento.original if metodo == ORIGINAL else procesamiento.recortes
                 if (resultado.texto if resultado is not None else "") != fila["lectura"]:
                     raise ValueError("La lectura y las regiones difieren.")
                 foto = Path(fila["archivo"]).resolve()
                 lecturas[foto] = LecturaImportada(etiqueta, resultado, fila["error"],
-                                                  {k: fila.get(k) or "" for k in CAMPOS_AJUSTES})
+                                                  {k: fila.get(k) or "" for k in CAMPOS_AJUSTES}, procesamiento)
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(f"Fila {lector.line_num}: {exc}") from exc
     return lecturas
