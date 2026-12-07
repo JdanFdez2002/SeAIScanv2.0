@@ -12,7 +12,9 @@ from OCR.rotaciones import combinar_regiones, coordenadas_originales
 if TYPE_CHECKING:
     from Captura.motor import CaptureEngine
     from Configuracion.captura import CaptureSettings
+    from Configuracion.seguimiento import TrackingSettings
     from OCR.motor import MotorRapidOCR
+    from Seguimiento.detector import Detector
 
 
 ORIGINAL, RECORTES, COMPARATIVO = "Original", "YOLO + OCR", "Comparativo"
@@ -26,6 +28,7 @@ class LecturaRecorte:
     deteccion: Detection | None
     resultado: ResultadoOCR | None
     error: str = ""
+    segundos: float | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,7 @@ class ProcesamientoFoto:
     dispositivo_yolo_solicitado: str = ""
     fp16_yolo_solicitado: bool | None = None
     segundos_captura: float | None = None
+    detecciones_originales: tuple[Detection, ...] = ()
 
 
 def trasladar(regiones, izquierda, arriba):
@@ -61,11 +65,15 @@ class _MedidorDeteccion:
     def __init__(self, detector):
         self.detector = detector
         self.segundos = None
+        self.detecciones = ()
 
     def detect_photo(self, pixels, *, confidence, inference_size):
         inicio = perf_counter()
+        self.detecciones = ()
         try:
-            return self.detector.detect_photo(pixels, confidence=confidence, inference_size=inference_size)
+            self.detecciones, dispositivo = self.detector.detect_photo(
+                pixels, confidence=confidence, inference_size=inference_size)
+            return self.detecciones, dispositivo
         finally:
             self.segundos = perf_counter() - inicio
 
@@ -73,15 +81,26 @@ class _MedidorDeteccion:
 class CoordinadorOCR:
     """Reutiliza OCR y, si se aporta, el motor de Captura de la sesión."""
 
-    def __init__(self, motor: "MotorRapidOCR", captura: "CaptureEngine | None" = None):
+    def __init__(self, motor: "MotorRapidOCR", captura: "CaptureEngine | None" = None, *,
+                 detector: "Detector | None" = None, preferencias_yolo: "TrackingSettings | None" = None):
         self.motor = motor
         self.captura = captura
         self._medidor = None
-        self._preferencias_yolo = None
+        self._preferencias_yolo = preferencias_yolo
+        self._detector_propio = None
+        if detector is not None:
+            if captura is not None:
+                raise ValueError("Indique un solo motor de Captura o detector de la sesión.")
+            self._usar_detector(detector)
+
+    def _usar_detector(self, detector):
+        from Captura.motor import CaptureEngine
+
+        self._medidor = _MedidorDeteccion(detector)
+        self.captura = CaptureEngine(self._medidor)
 
     def _abrir_captura(self):
         if self.captura is None:
-            from Captura.motor import CaptureEngine
             from Configuracion.seguimiento import load_tracking_settings
             from Seguimiento.detector import Detector
 
@@ -89,18 +108,18 @@ class CoordinadorOCR:
             detector = Detector()
             try:
                 detector.configure(preferencias)
-                medidor = _MedidorDeteccion(detector)
-                self.captura = CaptureEngine(medidor)
+                self._usar_detector(detector)
             except Exception:
                 detector.close()
                 raise
-            self._medidor = medidor
+            self._detector_propio = detector
             self._preferencias_yolo = preferencias
         return self.captura
 
     def cerrar(self):
-        if self._medidor is not None:
-            self._medidor.detector.close()
+        if self._detector_propio is not None:
+            self._detector_propio.close()
+            self._detector_propio = None
             self._medidor = None
             self.captura = None
             self._preferencias_yolo = None
@@ -131,6 +150,7 @@ class CoordinadorOCR:
         resultado_recortes = None
         error_original = error_recortes = dispositivo = ""
         deteccion = segundos_captura = None
+        detecciones_originales = ()
         respaldo = False
         segundos_ocr = 0.0
         foto = lote = None
@@ -144,6 +164,7 @@ class CoordinadorOCR:
                 configuracion = captura or load_capture_settings()
                 if self._medidor is not None:
                     self._medidor.segundos = None
+                    self._medidor.detecciones = ()
                 inicio_captura = perf_counter()
                 try:
                     lote = motor_captura.detect(foto, configuracion)
@@ -151,6 +172,7 @@ class CoordinadorOCR:
                     segundos_captura = perf_counter() - inicio_captura
                     if self._medidor is not None:
                         deteccion = self._medidor.segundos
+                        detecciones_originales = self._medidor.detecciones
                 dispositivo = lote.device
                 respaldo = not lote.detections
             except Exception as exc:
@@ -168,6 +190,7 @@ class CoordinadorOCR:
             recortes = []
             lectura_completa = original
             for imagen in lote.prepared_images:
+                inicio_recorte = perf_counter()
                 izquierda, arriba, derecha, abajo = imagen.crop_bounds
                 lectura = None
                 error = ""
@@ -183,7 +206,7 @@ class CoordinadorOCR:
                     error = str(exc) or type(exc).__name__
                 recortes.append(LecturaRecorte(str(foto.source_path or ruta),
                                                (izquierda, arriba, derecha, abajo),
-                                               imagen.detection, lectura, error))
+                                               imagen.detection, lectura, error, perf_counter() - inicio_recorte))
             validos = [r.resultado for r in recortes if r.resultado is not None]
             if not validos:
                 error_recortes = " · ".join(f"Recorte {i}: {r.error}" for i, r in enumerate(recortes, 1))
@@ -197,4 +220,5 @@ class CoordinadorOCR:
                                  dispositivo_yolo=dispositivo, segundos_total=perf_counter() - inicio,
                                  respaldo=respaldo, segundos_ocr=segundos_ocr, segundos_captura=segundos_captura,
                                  dispositivo_yolo_solicitado=preferencias.device if preferencias else "",
-                                 fp16_yolo_solicitado=preferencias.fp16 if preferencias else None)
+                                 fp16_yolo_solicitado=preferencias.fp16 if preferencias else None,
+                                 detecciones_originales=detecciones_originales)

@@ -58,6 +58,8 @@ El descargador guarda el detector, el reconocedor y el diccionario multilingüe 
 
 `Compartido.ocr.MotorOCR` define el protocolo que pueden consumir otros módulos sin importar PySide6. `OCR.motor.MotorRapidOCR(config=None, modelos=DIRECTORIO)` lo implementa. Conserva una instancia del motor durante la sesión para reutilizar los pesos. Las llamadas sobre la misma instancia se serializan.
 
+La etapa 07 también admite `CoordinadorOCR(motor, detector=detector, preferencias_yolo=seguimiento)`. El llamador configura y cierra el detector de su sesión. Captura usa ese detector y el medidor registra en `ProcesamientoFoto.detecciones_originales` las cajas que devolvió antes de la selección de recortes únicos. Cada `LecturaRecorte.segundos` mide el tiempo empleado en ese recorte, incluido un pase fallido. Los CSV anteriores siguen admitiéndose.
+
 ```python
 from Compartido.ocr import MotorOCR
 from OCR.motor import MotorRapidOCR

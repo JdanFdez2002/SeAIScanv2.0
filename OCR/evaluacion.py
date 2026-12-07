@@ -238,7 +238,8 @@ def resultado_csv(datos):
     if "recortes" in datos:
         recortes = tuple(LecturaRecorte(r["archivo"], tuple(r["limites"]),
                                         Detection(**r["deteccion"]) if r["deteccion"] is not None else None,
-                                        resultado_csv(r["resultado"]), r["error"]) for r in datos["recortes"])
+                                        resultado_csv(r["resultado"]), r["error"], r.get("segundos"))
+                         for r in datos["recortes"])
         return ResultadoRecortes(*campos, recortes)
     return ResultadoOCR(*campos)
 
@@ -291,6 +292,7 @@ def importar_lecturas(ruta: Path):
                     datos = json.loads(fila["procesamiento_json"])
                     datos["original"] = resultado_csv(datos["original"])
                     datos["recortes"] = resultado_csv(datos["recortes"])
+                    datos["detecciones_originales"] = tuple(Detection(**d) for d in datos.get("detecciones_originales", ()))
                     procesamiento = ProcesamientoFoto(**datos)
                     resultado = procesamiento.original if metodo == ORIGINAL else procesamiento.recortes
                 if (resultado.texto if resultado is not None else "") != fila["lectura"]:

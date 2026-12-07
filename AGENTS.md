@@ -17,6 +17,13 @@
 - Mantén una sola autoridad de movimiento físico PTZ por sesión de operación.
 - Garantiza el funcionamiento offline en producción, incluido el acceso por red local a las cámaras RTSP.
 
+## Operación automática y asistencia manual
+
+- Usa el flujo automático por defecto y ofrece una acción manual directa cuando la detección o el reconocimiento no resuelvan el caso.
+- Permite registrar un intento sin código con su fotografía, fecha, tipo y motivo. El operador puede completar el código o agregar un identificador omitido por la detección desde el flujo de trabajo habitual.
+- Distingue las lecturas automáticas, manuales y corregidas. Conserva el resultado original y el historial de las intervenciones.
+- Permite finalizar la inspección con lecturas pendientes y completarlas después dentro de la misma inspección.
+
 ## GPU y portabilidad
 
 - Prioriza CUDA para la inferencia de modelos compatibles. Evalúa NVDEC para decodificar video RTSP y usa la GPU para procesar imágenes cuando aporte una mejora real de rendimiento.

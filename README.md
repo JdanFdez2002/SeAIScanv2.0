@@ -2,13 +2,13 @@
 
 Sistema modular de visión artificial para las sesiones de inspección de SVTI.
 
-Esta etapa establece la estructura y la arquitectura. Las funciones de operación y las interfaces se incorporarán en etapas posteriores.
+La etapa 07 integra los seis motores en un coordinador Python común. Principal y Laboratorio serán aplicaciones independientes que consumirán su API.
 
 ## Estructura
 
 | Directorio | Responsabilidad |
 | --- | --- |
-| `Principal/` | Integración y coordinación de los módulos. |
+| `Coordinador/` | Procesamiento de fotos, captura, clasificación, evidencias e intervenciones por intento. |
 | `Camara/` | RTSP, canales 101/102/103 y control Hikvision de PTZ, enfoque y zoom. |
 | `Seguimiento/` | Detección con YOLO, selección manual y automática de objetivos y autoseguimiento. |
 | `Captura/` | Fotografía de alta resolución, recorte del objetivo y procesamiento de imágenes. |
@@ -22,3 +22,14 @@ Esta etapa establece la estructura y la arquitectura. Las funciones de operació
 | `docs/` | Documentación del proyecto. |
 
 Consulta la [arquitectura](docs/arquitectura.md) para conocer las reglas de integración y despliegue, y [AGENTS.md](AGENTS.md) para las reglas de trabajo en el repositorio.
+
+## Hoja de ruta
+
+| Etapa | Entrega | Estado |
+| --- | --- | --- |
+| 01–06.2 | Motores e interfaces independientes de Cámara, Seguimiento, Captura, OCR, Identificadores y Registros | Registros 06.1 y 06.2 validados manualmente |
+| 07 | Coordinador general, trazabilidad por captura y referencias verificadas de objetivos | Implementada. Validación de ejecución y de cámara en terreno pendiente |
+| Próximas aplicaciones | Principal para la operación SVTI y Laboratorio para la validación técnica | Pendientes |
+| Evaluación e informes | Reconocimiento por número de intentos y generación de informes con evidencias de terreno | Pendientes |
+
+La [API del coordinador](Coordinador/README.md) documenta la integración de ambas aplicaciones, el ciclo de una inspección y la recuperación de evidencias.

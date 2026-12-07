@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [tool.setuptools]
-packages = ["Camara", "Captura", "Compartido", "Configuracion", "Identificadores", "OCR", "Seguimiento"]
+packages = ["Camara", "Captura", "Compartido", "Configuracion", "Coordinador", "Identificadores", "OCR", "Registros", "Seguimiento"]
 
 [project.optional-dependencies]
 ocr = [

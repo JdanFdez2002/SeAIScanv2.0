@@ -14,3 +14,10 @@ __pycache__/
 /Modelos/OCR/
 DatasetOCR/
 *.ocr.csv
+
+# Almacenes de Registros, también en carpetas de datos personalizadas
+registros.sqlite3*
+evidencias-registros/
+*.registros.zip
+*.registros.csv
+*.registros.json
