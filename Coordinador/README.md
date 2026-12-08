@@ -43,11 +43,11 @@ Importa `CoordinadorGeneral`, `OpcionesReconocimiento`, `ContextoIntento`, `Resu
 | `capturar(flujo, camara, contexto, opciones=…)` | Obtiene una fotografía del flujo existente y procesa los bytes archivados. La fecha procede de Captura. |
 | `iniciar_inspeccion(nombre)`, `finalizar_inspeccion(id)` | El inicio devuelve el ID de sesión de Registros. El cierre admite lecturas pendientes. |
 | `registrar_pendiente(intento_id, tipo, motivo)` | Agrega un pendiente vinculado a la fotografía del intento. Devuelve el ID de lectura. |
-| `completar_pendiente(lectura_id, codigo, *, tipo=None, motivo=…)` | Completa esa lectura en su inspección y registra el motivo en el historial. |
+| `completar_pendiente(lectura_id, codigo, *, tipo=None, motivo="")` | Completa esa lectura en su inspección. El historial conserva el motivo cuando el operador lo proporciona. |
 | `agregar_manual(intento_id, codigo, tipo)`, `corregir(lectura_id, codigo, tipo, motivo)` | El alta devuelve el ID del identificador omitido. La corrección conserva la lectura de origen, el valor anterior y el posterior. |
 | `detalle_intento(intento_id)`, `leer_recorte(intento_id, indice)` | Recuperan el detalle persistido o los píxeles BGR del recorte en su resolución original. El índice comienza en cero. |
 | `registrar_referencia(referencia)` | Agrega una verificación manual al historial de un objetivo de Laboratorio. |
-| `cerrar()` | Devuelve un futuro que termina al drenar los trabajos y liberar los motores propios. Puede llamarse varias veces. |
+| `cerrar()` | Devuelve un futuro que termina al drenar los trabajos y liberar los motores propios. Puede llamarse varias veces. Con envíos técnicos únicamente en memoria, el futuro informa del bloqueo y el coordinador sigue disponible para recuperar los envíos o continuar la operación. |
 
 Los métodos de la tabla, salvo el constructor, entregan futuros. Un futuro de procesamiento se puede cancelar antes de que el trabajador lo inicie. El cierre acepta la finalización de los trabajos ya enviados.
 
@@ -89,3 +89,6 @@ Principal usa `conectar_video(camara, clave)` para crear explícitamente una ses
 - Registros migra al esquema 4. La migración conserva el ámbito definido en el esquema 3. Las bases de versiones 1 y 2 se consideran operativas.
 
 En 08.2, `procesar_foto` y `capturar` admiten el argumento opcional `abrir_inspeccion=True`. Registros fija la sesión en la misma transacción que crea el intento. `panel_camiones(sesion=None)` devuelve inspecciones y observaciones agrupadas para presentación. `seleccionar_camion(ids, sesion, incluir, tipo=None)` registra la decisión con su inspección, y admite confirmar una clase. `asociar_lecturas(ids, sesion)` reasigna o desvincula un lote atómicamente. Cada operación devuelve un futuro. Principal utiliza `edicion_en_paralelo=True` para atender consultas y correcciones durante el OCR con el mismo almacén. Los demás consumidores conservan por defecto la cola única y el comportamiento previo al iniciar intentos.
+## Registro opcional de Principal
+
+`jornadas_compatibles()`, `iniciar_registro_tecnico(nombre=...)`, `iniciar_registro_tecnico(jornada=...)`, `finalizar_registro_tecnico()` y `recuperar_registro_tecnico()` devuelven futuros en el coordinador operativo. Las transiciones esperan las capturas y ediciones anteriores. La entrega registra su progreso y sus errores en `registro_tecnico`. El procesamiento admite los parámetros opcionales `disparo` y `preferencias` para documentar la solicitud original. [Persistencia y recuperación](../Registros/README.md)

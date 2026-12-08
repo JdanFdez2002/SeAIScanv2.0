@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 
 from Compartido.identificadores import Candidato, Clase
+from Compartido.laboratorio import PlanCaptura
 
 
 @dataclass(frozen=True)
@@ -11,6 +12,7 @@ class ContextoIntento:
     inspeccion_id: int | None = None
     asociar_activa: bool = True
     tipo_previsto: Clase = Clase.DESCONOCIDO
+    evaluacion: PlanCaptura | None = None
 
     def __post_init__(self):
         if not self.jornada_id.strip() or not self.objetivo_id.strip():

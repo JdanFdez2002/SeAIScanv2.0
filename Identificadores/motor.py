@@ -200,6 +200,9 @@ class MotorIdentificadores:
                 if _misma_fuente(candidato.evidencias[0], evidencia):
                     if evidencia not in candidato.evidencias:
                         valores = [c for c in (candidato.confianza_ocr, confianza) if c is not None]
+                        if (d.clase == Clase.PRECINTO and d.texto.isdecimal()
+                                and candidato.validacion == Validacion.REVISION and d.estado == Validacion.FORMATO):
+                            candidato = replace(candidato, validacion=d.estado, motivo=d.motivo)
                         candidatos[pos] = replace(candidato, evidencias=(*candidato.evidencias, evidencia),
                                                   confianza_ocr=max(valores, default=None))
                     return
@@ -214,9 +217,9 @@ class MotorIdentificadores:
         return tuple(sorted(candidatos, key=_prioridad))
 
 
-def revisar(candidato: Candidato, texto: str, clase: Clase, motivo: str) -> Candidato:
-    if not texto.strip() or not motivo.strip():
-        raise ValueError("Indique el texto confirmado y el motivo de la revisión.")
+def revisar(candidato: Candidato, texto: str, clase: Clase, motivo: str = "") -> Candidato:
+    if not texto.strip():
+        raise ValueError("Indique el texto confirmado.")
     clase = Clase(clase)
     vigente = normalizar_patente(texto) if clase == Clase.PATENTE else texto.strip()
     return replace(candidato, revision=RevisionManual(vigente, clase, motivo.strip()))

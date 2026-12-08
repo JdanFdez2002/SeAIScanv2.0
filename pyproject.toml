@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [tool.setuptools]
-packages = ["Camara", "Captura", "Compartido", "Configuracion", "Coordinador", "Identificadores", "Interfaz", "OCR", "Principal", "Registros", "Seguimiento"]
+packages = ["Camara", "Captura", "Compartido", "Configuracion", "Coordinador", "Identificadores", "Interfaz", "Laboratorio", "OCR", "Principal", "Registros", "Seguimiento"]
 
 [tool.setuptools.package-data]
 Interfaz = ["*.qss"]

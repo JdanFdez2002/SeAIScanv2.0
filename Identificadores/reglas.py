@@ -15,7 +15,7 @@ MEDIDA = re.compile(
 )
 SEPARADORES_PATENTE = re.compile(r"[\s.·•-]")
 FORMATOS_PATENTE = (re.compile(r"([A-Z]{2})([A-Z]{2})([0-9]{2})"),
-                   re.compile(r"([A-Z]{2})([0-9]{4})"))
+                   re.compile(r"([A-Z]{2})([0-9]{2})([0-9]{2})"))
 LETRAS = dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", (n for n in range(10, 39) if n % 11)))
 
 
@@ -110,7 +110,8 @@ def clasificar(texto: str, contexto: str, config: ConfigIdentificadores) -> tupl
     elif contexto == "precinto" or (not patente and contexto in ("", "desconocido")):
         posible = _coincidencia(config.precintos_posibles, sello)
         if posible:
-            opciones.append(Diagnostico(sello, Clase.PRECINTO, Validacion.FORMATO,
+            estado = Validacion.REVISION if sello.isdecimal() and contexto != "precinto" else Validacion.FORMATO
+            opciones.append(Diagnostico(sello, Clase.PRECINTO, estado,
                                          f"Posible precinto según el patrón {posible}. Requiere confirmación manual."))
     if patente:
         opciones.append(Diagnostico(normalizar_patente(limpio), Clase.PATENTE, Validacion.FORMATO,

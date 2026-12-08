@@ -12,6 +12,18 @@ La primera captura abre la inspección del camión si hace falta. **Finalizar in
 
 **Abrir fotografía** muestra la fuente local en el visor de vídeo, ajustada a su tamaño y proporción. **Capturar y leer** procesa el archivo original mediante el mismo coordinador que se usa en directo. Puedes indicar el tipo esperado antes de capturar o dejarlo en **Automático**. Si falta el código, queda un pendiente de la clase conocida o de tipo desconocido.
 
+### Registrar una jornada técnica
+
+1. En **Operación**, pulsa **Registrar jornada técnica**. Crea una jornada con un nombre o selecciona una compatible. Se ofrecen jornadas creadas o activas sin una inspección de Laboratorio abierta y cuya procedencia técnica, si existe, corresponde al mismo almacén operativo.
+2. Trabaja desde Principal con los controles habituales. Junto al acceso se muestran el nombre y los totales archivados de inspecciones, capturas y lecturas. Una captura independiente se conserva en la jornada aunque no tenga camión. La jornada recopila los eventos posteriores a su activación, incluida cualquier edición que hagas sobre una lectura anterior. El intento original de esa lectura puede quedar fuera del período.
+3. Pulsa **Finalizar registro técnico**. Principal espera los procesamientos y ediciones ya solicitados y entrega el cierre después de los datos. Puedes continuar usando Principal y la inspección operativa.
+4. Puedes cerrar Principal o Laboratorio y continuar la jornada más tarde. Principal recupera el período activo del mismo almacén operativo después de adquirir la reserva exclusiva. Sin una vinculación activa, el registro comienza desactivado.
+5. Si falla el almacenamiento, **Recuperar pendientes** reintenta la entrega. Los envíos en disco sobreviven al reinicio. Si quedan envíos únicamente en memoria, Principal espera las capturas y ediciones y ofrece **Reintentar** o **Cancelar** antes de salir.
+
+En **Historial**, la pestaña **Inspecciones** muestra inicialmente las inspecciones de la jornada técnica vinculada. El selector **Todas las inspecciones** amplía la vista al historial operativo completo. Las inspecciones se identifican por su vínculo de origen, incluidas las pendientes de entrega.
+
+En **Jornadas** de Laboratorio, selecciona una fila para consultar sus datos o solicitar la finalización. Una reapertura explícita desde Laboratorio recupera la vinculación autorizada con el mismo almacén operativo, tanto con Principal abierto como al reiniciarlo. Si Principal está procesando una captura, la completa y entrega sus registros antes del cierre técnico. [Consulta de registros de Principal](../Laboratorio/README.md#jornadas-registradas-desde-principal)
+
 **Conectar cámara** solicita la contraseña de la sesión. El selector **Vídeo** elige el canal del visor y **Captura** el canal de la fotografía de reconocimiento. El canal visible puede usarse también para capturar. Cambiar el canal de vídeo detiene el movimiento y limpia la selección anterior.
 
 | Acción | Control |

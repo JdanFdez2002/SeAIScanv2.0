@@ -8,7 +8,8 @@ QLabel[rol="codigo"] { font-size: 18px; font-weight: 650; }
 QLabel[rol="detalle"] { color: $suave; font-size: 13px; }
 QTabBar::tab { background: $fondo; color: $suave; padding: 10px 16px; border-bottom: 3px solid transparent; }
 QTabBar::tab:selected { color: $texto; border-bottom-color: $marca; font-weight: 600; }
-QTabBar::tab:hover { background: $hover; }
+QTabBar::tab:hover:enabled { background: $hover; }
+QTabBar::tab:disabled { color: $apagado; background: $fondo; border-bottom-color: transparent; }
 QPushButton, QToolButton { background: $control; color: $texto; border: 1px solid $borde;
     border-radius: 7px; padding: 0 12px; min-height: 36px; font-weight: 550; }
 QPushButton:hover, QToolButton:hover { background: $hover; border-color: $marca; }

@@ -1,22 +1,42 @@
 """Formularios y visor de evidencias de la interfaz independiente."""
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
-from PySide6.QtCore import QDate, QDateTime, Qt
-from PySide6.QtGui import QImage, QImageReader, QPixmap
+from PySide6.QtCore import QDate, QDateTime, QRectF, Qt
+from PySide6.QtGui import QImage, QImageReader
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QDateTimeEdit, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QLabel,
-    QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
+    QLineEdit, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
 from Compartido.identificadores import Clase, Validacion
+from Interfaz.fotografia import VisorFotografia
+from Interfaz.visor_json import VisorJSON
 from Registros.motor import ESTADOS, IMAGENES
 
 
 def fecha_local(texto):
-    return datetime.fromisoformat(texto).astimezone().strftime("%d/%m/%Y %H:%M:%S") if texto else ""
+    if not texto:
+        return ""
+    fecha = datetime.fromisoformat(texto)
+    if len(texto) > 10:
+        if fecha.tzinfo is None:
+            fecha = fecha.replace(tzinfo=timezone.utc)
+        fecha = fecha.astimezone()
+    return fecha.strftime("%d/%m/%Y %H:%M:%S")
+
+
+class FechaTabla(QTableWidgetItem):
+    def __init__(self, original):
+        super().__init__(fecha_local(original))
+        self.original = original or ""
+
+    def __lt__(self, otra):
+        if isinstance(otra, FechaTabla):
+            return self.original < otra.original
+        return super().__lt__(otra)
 
 
 def combo(valores, actual=None):
@@ -48,13 +68,14 @@ def tabla(columnas, multiple=False, *, clase=QTableWidget):
     return vista
 
 
-def llenar(vista, filas):
+def llenar(vista, filas, *, ajustar_columnas=True):
     vista.setRowCount(0)
     vista.setRowCount(len(filas))
     for i, valores in enumerate(filas):
         for j, valor in enumerate(valores):
             vista.setItem(i, j, QTableWidgetItem(str(valor) if valor is not None else ""))
-    vista.resizeColumnsToContents()
+    if ajustar_columnas:
+        vista.resizeColumnsToContents()
 
 
 def seleccion(vista):
@@ -185,10 +206,10 @@ class Correccion(QDialog):
             form.addRow("Motivo del fallo", QLabel(lectura["motivo_fallo"]))
         self.codigo = QLineEdit(lectura["codigo"])
         self.tipo = combo(Clase, lectura["tipo"])
-        self.motivo = QLineEdit("Ingreso manual del código" if pendiente else "")
+        self.motivo = QLineEdit()
         form.addRow("Código vigente", self.codigo)
         form.addRow("Tipo", self.tipo)
-        form.addRow("Motivo", self.motivo)
+        form.addRow("Motivo (opcional)", self.motivo)
         form.addRow(botones(self, "Guardar código" if pendiente else "Guardar corrección"))
 
 
@@ -234,15 +255,16 @@ class Detalle(QDialog):
         tabs.addTab(VisorEvidencias(motor, lectura["evidencias"]), "Fotografías y recortes")
         tabs.addTab(texto_solo(texto_historial(lectura["historial"])), "Historial")
         if lectura["candidato"]:
-            tabs.addTab(texto_solo(json.dumps(lectura["candidato"], ensure_ascii=False, indent=2)),
+            tabs.addTab(VisorJSON(json.dumps(lectura["candidato"], ensure_ascii=False, indent=2)),
                         "Resultado de Identificadores")
 
 
 class VisorEvidencias(QWidget):
-    def __init__(self, motor, evidencias, parent=None):
+    def __init__(self, motor, evidencias, parent=None, *, detecciones=()):
         super().__init__(parent)
         self.motor = motor
         self.evidencias = evidencias
+        self.detecciones = detecciones
         pagina = QVBoxLayout(self)
         self.lista = QComboBox()
         for e in self.evidencias:
@@ -250,20 +272,14 @@ class VisorEvidencias(QWidget):
             falta = "" if e["ruta"] else ", archivo ausente"
             self.lista.addItem(f"{e['rol'].capitalize()}, {e['nombre']}{limites}{falta}")
         pagina.addWidget(self.lista)
-        self.completa = QCheckBox("Tamaño original")
-        pagina.addWidget(self.completa)
-        self.scroll = QScrollArea()
-        self.scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.imagen = QLabel()
-        self.scroll.setWidget(self.imagen)
-        pagina.addWidget(self.scroll)
+        self.visor = VisorFotografia()
+        pagina.addWidget(self.visor, 1)
         self.lista.currentIndexChanged.connect(self.cargar)
-        self.completa.toggled.connect(self.escalar)
-        self.pixmap = QPixmap()
         self.cargar(self.lista.currentIndex())
 
     def cargar(self, indice):
-        self.pixmap = QPixmap()
+        imagen = QImage()
+        x = y = 0
         mensaje = "La lectura no tiene fotografías adjuntas."
         if indice >= 0:
             e = self.evidencias[indice]
@@ -275,33 +291,11 @@ class VisorEvidencias(QWidget):
                 mensaje = reader.errorString()
                 if not imagen.isNull() and e["limites"]:
                     x, y, derecha, abajo = e["limites"]
-                    if derecha <= imagen.width() and abajo <= imagen.height():
+                    if 0 <= x < derecha <= imagen.width() and 0 <= y < abajo <= imagen.height():
                         imagen = imagen.copy(x, y, derecha - x, abajo - y)
                     else:
                         mensaje = "Los límites del recorte exceden el tamaño de la fotografía."
                         imagen = QImage()
-                self.pixmap = QPixmap.fromImage(imagen)
-        if self.pixmap.isNull():
-            self.imagen.setText(mensaje)
-            self.imagen.adjustSize()
-        else:
-            self.escalar()
-
-    def escalar(self):
-        if self.pixmap.isNull():
-            return
-        pixmap = self.pixmap
-        if not self.completa.isChecked():
-            pixmap = pixmap.scaled(self.scroll.viewport().size(), Qt.AspectRatioMode.KeepAspectRatio,
-                                    Qt.TransformationMode.SmoothTransformation)
-        self.imagen.setPixmap(pixmap)
-        self.imagen.adjustSize()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if hasattr(self, "pixmap"):
-            self.escalar()
-
-    def showEvent(self, event):
-        super().showEvent(event)
-        self.escalar()
+        cajas = [QRectF(d["x1"] - x, d["y1"] - y, d["x2"] - d["x1"], d["y2"] - d["y1"])
+                 for d in self.detecciones]
+        self.visor.cargar(imagen, mensaje, cajas)

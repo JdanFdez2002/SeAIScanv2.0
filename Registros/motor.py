@@ -13,6 +13,8 @@ from Compartido.integracion import ContextoIntento, ReferenciaVerificada, TrazaI
 from Compartido.registros import FiltrosRegistros
 from Configuracion import registros as configuracion
 from Registros.almacen import Almacen, ahora, destino_atomico, ruta_evidencia, serializar
+from Registros.evaluacion import EvaluacionCampo
+from Registros.registro_principal import RegistroPrincipal
 from Registros.seleccion import TIPOS_CAMION, agrupar, codigo_vigente, lectura_incluida
 
 IMAGENES = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif", ".ppm", ".pgm"}
@@ -101,12 +103,20 @@ class MotorRegistros:
             raise ValueError("Indique la carpeta de datos técnicos.")
         self._almacen = Almacen(configuracion.cargar() if carpeta is None else carpeta, ambito=ambito)
         self._ambito = ambito
+        self.evaluacion = EvaluacionCampo(self, self._almacen) if ambito == "laboratorio" else None
 
     @property
     def carpeta(self):
         return self._almacen.carpeta
 
+    def registro_desde_principal(self, destino):
+        if self._ambito != "operacion":
+            raise ValueError("El origen del registro debe ser operativo.")
+        return RegistroPrincipal(self._almacen, destino)
+
     def iniciar_intento(self, contexto: ContextoIntento, fuente: str, traza: TrazaIntento, *, abrir_inspeccion=False):
+        if contexto.evaluacion is not None and self.evaluacion is None:
+            raise ValueError("El plan de evaluación requiere el almacén técnico.")
         intento = uuid4().hex
         with self._almacen.transaccion(escribir=True) as repo:
             sesion = _sesion_alta(repo, contexto.inspeccion_id, contexto.asociar_activa)
@@ -115,6 +125,9 @@ class MotorRegistros:
             repo.db.execute("""INSERT INTO intentos(id,jornada,objetivo,sesion_id,sesion_original_id,inicio,fuente,estado,traza)
                 VALUES (?,?,?,?,?,?,?,'en curso',?)""", (intento, contexto.jornada_id, contexto.objetivo_id,
                 sesion, sesion, ahora(), fuente, serializar(asdict(traza))))
+            if contexto.evaluacion is not None:
+                self.evaluacion.inscribir_captura(repo, intento, contexto)
+            repo.intentos_modificados.append(intento)
         return intento, sesion
 
     def panel_camiones(self, sesion_id=None):
@@ -156,6 +169,9 @@ class MotorRegistros:
         if tipo is not None and (not incluir or tipo not in TIPOS_CAMION):
             raise ValueError("Seleccione un tipo de identificador del camión.")
         with self._almacen.transaccion(escribir=True) as repo:
+            if self._almacen.observador and sesion is not None:
+                _, grupos = self._panel_camiones(repo, sesion)
+                repo.sugerencias_seleccion = {i: g["sugerida"] for g in grupos for i in g["ids"]}
             for lectura in dict.fromkeys(ids):
                 fila = repo.lectura(lectura)
                 if sesion is None or fila["sesion_id"] != sesion:
@@ -163,7 +179,7 @@ class MotorRegistros:
                 if incluir and (not fila["codigo"].strip() or (tipo or fila["tipo"]) not in TIPOS_CAMION):
                     raise ValueError("Indique el código y su tipo antes de seleccionarlo.")
                 if tipo is not None and fila["tipo"] != tipo:
-                    self._corregir(repo, lectura, fila["codigo"], tipo, "Tipo confirmado al seleccionar para el camión")
+                    self._corregir(repo, lectura, fila["codigo"], tipo, "")
                 self._seleccionar(repo, lectura, sesion, incluir)
 
     @staticmethod
@@ -179,7 +195,7 @@ class MotorRegistros:
                     antes={"incluida": previo[0] if previo else None},
                     despues={"incluida": incluir, "sesion_id": sesion})
 
-    def archivar_foto_intento(self, intento_id, ruta, fecha, *, origen_fecha="aportada"):
+    def archivar_foto_intento(self, intento_id, ruta, fecha, *, origen_fecha="aportada", traza=None):
         """Fija una única captura y asigna su ordinal dentro de la jornada y objetivo."""
         ruta = Path(ruta)
         if origen_fecha not in ("ingreso", "aportada"):
@@ -190,23 +206,44 @@ class MotorRegistros:
             intento = repo.intento(intento_id)
             if intento["archivo"] is not None:
                 raise ValueError("El intento ya tiene una fotografía.")
+            if self.evaluacion is not None:
+                self.evaluacion.exigir_traza_abierta(repo, intento_id)
             clave, relativa = repo.archivar(ruta)
             numero = repo.db.execute("""SELECT coalesce(max(numero),0)+1 FROM intentos
                 WHERE jornada=? AND objetivo=?""", (intento["jornada"], intento["objetivo"])).fetchone()[0]
             repo.db.execute("UPDATE intentos SET archivo=?, fecha_foto=?, origen_fecha=?, numero=? WHERE id=?",
                             (clave, _utc(fecha), origen_fecha, numero, intento_id))
+            if self.evaluacion is not None:
+                self.evaluacion.numerar_captura(repo, intento_id)
+            if traza is not None and (self.evaluacion or self._almacen.observador):
+                repo.db.execute("UPDATE intentos SET traza=? WHERE id=?", (serializar(asdict(traza)), intento_id))
+            repo.intentos_modificados.append(intento_id)
         return self.ruta_evidencia(relativa), numero
 
     def guardar_traza(self, intento_id, traza: TrazaIntento, estado):
         if estado not in ("en curso", "finalizado", "con incidencias"):
             raise ValueError("Estado del intento desconocido.")
         with self._almacen.transaccion(escribir=True) as repo:
+            if self.evaluacion is not None:
+                self.evaluacion.exigir_traza_abierta(repo, intento_id)
             if not repo.db.execute("UPDATE intentos SET traza=?,estado=? WHERE id=?",
                                    (serializar(asdict(traza)), estado, intento_id)).rowcount:
                 raise ValueError(f"No existe el intento {intento_id}.")
 
+            if self.evaluacion is not None and estado != "en curso":
+                self.evaluacion.fijar_sugerencias(repo, intento_id)
+            repo.intentos_modificados.append(intento_id)
+
     def listar_intentos(self, jornada_id, objetivo_id):
         with self._almacen.transaccion() as repo:
+            if self.evaluacion is not None:
+                return repo.filas("""SELECT i.id,e.numero,i.sesion_id,i.inicio,i.estado
+                    FROM evaluaciones_captura e JOIN intentos i ON i.id=e.intento
+                    WHERE i.jornada=?1 AND e.objetivo=?2 AND e.evaluado
+                    UNION ALL SELECT i.id,i.numero,i.sesion_id,i.inicio,i.estado FROM intentos i
+                    WHERE i.jornada=?1 AND i.objetivo=?2 AND NOT EXISTS
+                    (SELECT 1 FROM capturas_campo c WHERE c.intento=i.id) ORDER BY inicio,id""",
+                    (jornada_id, objetivo_id))
             return repo.filas("""SELECT id,numero,sesion_id,inicio,estado FROM intentos
                 WHERE jornada=? AND objetivo=? ORDER BY inicio,rowid""", (jornada_id, objetivo_id))
 
@@ -216,6 +253,8 @@ class MotorRegistros:
             intento["traza"] = json.loads(intento["traza"])
             intento["lecturas"] = repo.filas("""SELECT lectura_id,candidato,recorte FROM lecturas_intento
                 WHERE intento_id=? ORDER BY lectura_id""", (intento_id,))
+            if self.evaluacion is not None:
+                intento["objetivos"] = repo.filas("SELECT * FROM evaluaciones_captura WHERE intento=?", (intento_id,))
             return intento
 
     def evidencia_intento(self, intento_id, sesion):
@@ -249,13 +288,12 @@ class MotorRegistros:
         if self._ambito != "laboratorio":
             raise ValueError("Las referencias verificadas corresponden al almacén de Laboratorio.")
         with self._almacen.transaccion(escribir=True) as repo:
-            repo.db.execute("""INSERT INTO verificaciones(jornada,objetivo,instante,operador,codigos)
-                VALUES (?,?,?,?,?)""", (referencia.jornada_id, referencia.objetivo_id, ahora(),
-                referencia.operador, serializar(referencia.codigos)))
+            repo.verificar(referencia)
 
     def referencias(self, jornada_id, objetivo_id):
         with self._almacen.transaccion() as repo:
-            filas = repo.filas("""SELECT instante,operador,codigos FROM verificaciones
+            campos = ",estado,intento" if self.evaluacion is not None else ""
+            filas = repo.filas(f"""SELECT instante,operador,codigos{campos} FROM verificaciones
                 WHERE jornada=? AND objetivo=? ORDER BY id""", (jornada_id, objetivo_id))
             for fila in filas:
                 fila["codigos"] = json.loads(fila["codigos"])
@@ -325,11 +363,19 @@ class MotorRegistros:
     def guardar_manual(self, original, tipo, *, normalizado=None, validacion=Validacion.REVISION,
                        confianza=None, fecha=None, foto=None, recorte=None, asociar_activa=True, sesion_id=None,
                        intento_id=None):
+        with self._almacen.transaccion(escribir=True) as repo:
+            return self._guardar_manual(repo, original, tipo, normalizado=normalizado, validacion=validacion,
+                                        confianza=confianza, fecha=fecha, foto=foto, recorte=recorte,
+                                        asociar_activa=asociar_activa, sesion_id=sesion_id, intento_id=intento_id)
+
+    def _guardar_manual(self, repo, original, tipo, *, normalizado=None, validacion=Validacion.REVISION,
+                        confianza=None, fecha=None, foto=None, recorte=None, asociar_activa=True, sesion_id=None,
+                        intento_id=None):
         _texto(original)
         if normalizado is None:
             normalizado = original.strip() if tipo == Clase.PATENTE else original.strip().upper()
-        return self._alta_individual(
-            original, codigo_vigente(_texto(normalizado), tipo),
+        return self._insertar_individual(
+            repo, original, codigo_vigente(_texto(normalizado), tipo),
             tipo, validacion, confianza, fecha, foto, recorte, asociar_activa, sesion_id, motivo_fallo=None,
             intento_id=intento_id,
         )
@@ -340,44 +386,43 @@ class MotorRegistros:
         """Registra un intento automático sin código y devuelve el ID de la lectura."""
         if (foto is None and intento_id is None) or not isinstance(texto_original, str):
             raise ValueError("Indique la fotografía original y, si existe, el texto OCR.")
-        return self._alta_individual(
-            texto_original, "", tipo, Validacion.REVISION, confianza, fecha, foto, recorte,
-            asociar_activa, sesion_id, motivo_fallo=_texto(motivo).strip(),
-            intento_id=intento_id, indice_recorte=indice_recorte, limites=limites,
-        )
-
-    def _alta_individual(self, original, normalizado, tipo, validacion, confianza, fecha, foto,
-                         recorte, asociar_activa, sesion_id, *, motivo_fallo, intento_id=None,
-                         indice_recorte=None, limites=None):
         with self._almacen.transaccion(escribir=True) as repo:
-            origen_fecha = "aportada" if fecha else "ingreso"
-            if intento_id is not None:
-                intento = repo.intento(intento_id)
-                if intento["foto"] is None:
-                    raise ValueError("El intento carece de fotografía.")
-                sesion = intento["sesion_id"]
-                foto = self.ruta_evidencia(intento["foto"])
-                fecha = datetime.fromisoformat(intento["fecha_foto"])
-                origen_fecha = intento["origen_fecha"]
-            else:
-                sesion = _sesion_alta(repo, sesion_id, asociar_activa)
-            pendiente = motivo_fallo is not None
-            id_ = repo.insertar_lectura(dict(instante=_utc(fecha) if fecha else ahora(),
-                origen_fecha=origen_fecha, original=original,
-                normalizado=normalizado,
-                tipo=Clase(tipo).value, confianza=_confianza(confianza), validacion=Validacion(validacion).value,
-                candidato=None, sesion_id=sesion, importacion=None, motivo_fallo=motivo_fallo,
-                origen="automática" if pendiente else "manual"))
-            if intento_id is not None:
-                repo.enlazar_intento(id_, intento_id, recorte=indice_recorte)
-                if limites:
-                    repo.evidencia(id_, "recorte", foto.name, intento["archivo"], limites)
-            for rol, ruta in (("original", foto), ("recorte", recorte)):
-                if ruta is not None:
-                    _adjunto(repo, id_, rol, ruta)
-            repo.anotar("lectura", id_, "alta pendiente" if pendiente else "alta manual",
-                        despues={"sesion_id": sesion}, motivo=motivo_fallo or "")
-            return id_
+            return self._insertar_individual(repo, texto_original, "", tipo, Validacion.REVISION, confianza,
+                                             fecha, foto, recorte, asociar_activa, sesion_id,
+                                             motivo_fallo=_texto(motivo).strip(), intento_id=intento_id,
+                                             indice_recorte=indice_recorte, limites=limites)
+
+    def _insertar_individual(self, repo, original, normalizado, tipo, validacion, confianza, fecha, foto,
+                             recorte, asociar_activa, sesion_id, *, motivo_fallo, intento_id=None,
+                             indice_recorte=None, limites=None):
+        origen_fecha = "aportada" if fecha else "ingreso"
+        if intento_id is not None:
+            intento = repo.intento(intento_id)
+            if intento["foto"] is None:
+                raise ValueError("El intento carece de fotografía.")
+            sesion = intento["sesion_id"]
+            foto = self.ruta_evidencia(intento["foto"])
+            fecha = datetime.fromisoformat(intento["fecha_foto"])
+            origen_fecha = intento["origen_fecha"]
+        else:
+            sesion = _sesion_alta(repo, sesion_id, asociar_activa)
+        pendiente = motivo_fallo is not None
+        id_ = repo.insertar_lectura(dict(instante=_utc(fecha) if fecha else ahora(),
+            origen_fecha=origen_fecha, original=original,
+            normalizado=normalizado,
+            tipo=Clase(tipo).value, confianza=_confianza(confianza), validacion=Validacion(validacion).value,
+            candidato=None, sesion_id=sesion, importacion=None, motivo_fallo=motivo_fallo,
+            origen="automática" if pendiente else "manual"))
+        if intento_id is not None:
+            repo.enlazar_intento(id_, intento_id, recorte=indice_recorte)
+            if limites:
+                repo.evidencia(id_, "recorte", foto.name, intento["archivo"], limites)
+        for rol, ruta in (("original", foto), ("recorte", recorte)):
+            if ruta is not None:
+                _adjunto(repo, id_, rol, ruta)
+        repo.anotar("lectura", id_, "alta pendiente" if pendiente else "alta manual",
+                    despues={"sesion_id": sesion}, motivo=motivo_fallo or "")
+        return id_
 
     def adjuntar(self, id_, rol, ruta):
         if rol not in ("original", "recorte"):
@@ -402,7 +447,7 @@ class MotorRegistros:
     def ruta_evidencia(self, relativa):
         return ruta_evidencia(self.carpeta, relativa)
 
-    def corregir(self, id_, codigo, tipo, motivo, *, incluir_en_camion=False):
+    def corregir(self, id_, codigo, tipo, motivo="", *, incluir_en_camion=False):
         with self._almacen.transaccion(escribir=True) as repo:
             lectura = repo.lectura(id_)
             if lectura["codigo_pendiente"]:
@@ -412,7 +457,7 @@ class MotorRegistros:
             if incluir_en_camion and lectura["sesion_id"] is not None and tipo in TIPOS_CAMION:
                 self._seleccionar(repo, id_, lectura["sesion_id"], True)
 
-    def completar_pendiente(self, id_, codigo, *, tipo=None, motivo="Ingreso manual del código"):
+    def completar_pendiente(self, id_, codigo, *, tipo=None, motivo=""):
         """Completa un intento fallido sin cambiar su sesión ni su evidencia."""
         with self._almacen.transaccion(escribir=True) as repo:
             self._completar(repo, id_, codigo, tipo, motivo)
@@ -424,12 +469,13 @@ class MotorRegistros:
             raise ValueError("La lectura ya tiene un código o no corresponde a un intento pendiente.")
         tipo = Clase(tipo if tipo is not None else lectura["tipo"]).value
         cambios = {"codigo": codigo_vigente(_texto(codigo).strip(), tipo), "tipo": tipo}
-        repo.modificar(id_, cambios, "completada manualmente", _texto(motivo).strip())
+        repo.modificar(id_, cambios, "completada manualmente", (motivo or "").strip())
 
     @staticmethod
     def _corregir(repo, id_, codigo, tipo, motivo):
-        repo.modificar(id_, {"codigo": codigo_vigente(_texto(codigo).strip(), tipo), "tipo": Clase(tipo).value},
-                       "corrección manual", _texto(motivo).strip(), confirmar=True)
+        cambios = {"codigo": codigo_vigente(_texto(codigo).strip(), tipo), "tipo": Clase(tipo).value}
+        return repo.modificar(id_, cambios, "corrección manual", (motivo or "").strip(),
+                              confirmar=True, codigo_ingresado=codigo)
 
     def cambiar_estado(self, ids, estado, motivo=""):
         if estado not in ESTADOS:

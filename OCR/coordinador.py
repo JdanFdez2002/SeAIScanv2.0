@@ -52,6 +52,8 @@ class ProcesamientoFoto:
     fp16_yolo_solicitado: bool | None = None
     segundos_captura: float | None = None
     detecciones_originales: tuple[Detection, ...] = ()
+    resolucion: tuple[int, int] | None = None
+    canales: int | None = None
 
 
 def trasladar(regiones, izquierda, arriba):
@@ -165,6 +167,7 @@ class CoordinadorOCR:
         respaldo = False
         segundos_ocr = 0.0
         foto = lote = None
+        pixels = None
         if detectar:
             try:
                 from Captura.motor import load_photo
@@ -193,7 +196,8 @@ class CoordinadorOCR:
 
         if leer_original:
             try:
-                original = self._leer(foto.pixels if foto is not None else leer(ruta), ajustes, automatica)
+                pixels = foto.pixels if foto is not None else leer(ruta)
+                original = self._leer(pixels, ajustes, automatica)
                 segundos_ocr += original.segundos
             except Exception as exc:
                 error_original = str(exc) or type(exc).__name__
@@ -232,10 +236,14 @@ class CoordinadorOCR:
                                                   validos[0].dispositivo if validos else "",
                                                   tuple(recortes))
         preferencias = self._preferencias_yolo if detectar else None
+        if foto is not None:
+            pixels = foto.pixels
         return ProcesamientoFoto(original=original, recortes=resultado_recortes, error_original=error_original,
                                  error_recortes=error_recortes, segundos_deteccion=deteccion,
                                  dispositivo_yolo=dispositivo, segundos_total=perf_counter() - inicio,
                                  respaldo=respaldo, segundos_ocr=segundos_ocr, segundos_captura=segundos_captura,
                                  dispositivo_yolo_solicitado=preferencias.device if preferencias else "",
                                  fp16_yolo_solicitado=preferencias.fp16 if preferencias else None,
-                                 detecciones_originales=detecciones_originales)
+                                 detecciones_originales=detecciones_originales,
+                                 resolucion=(pixels.shape[1], pixels.shape[0]) if pixels is not None else None,
+                                 canales=pixels.shape[2] if pixels is not None else None)

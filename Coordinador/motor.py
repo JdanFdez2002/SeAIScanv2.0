@@ -7,6 +7,7 @@ from functools import lru_cache
 from hashlib import file_digest
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+import os
 import platform
 import sys
 from tempfile import TemporaryDirectory
@@ -18,6 +19,7 @@ from Coordinador.video import SesionVideo
 from Captura.motor import capture_photo, save_original
 from Compartido.identificadores import Clase, Validacion
 from Compartido.integracion import ContextoIntento, Incidencia, ReferenciaVerificada, ResultadoIntento, TrazaIntento
+from Compartido.laboratorio import EntradaEvaluacion, Fuente
 from Configuracion import ocr, registros
 from Configuracion.camara import CameraSettings
 from Configuracion.captura import CaptureSettings, load_capture_settings
@@ -49,20 +51,23 @@ def _firma(ruta, tamano, modificacion):
         return file_digest(archivo, "sha256").hexdigest()
 
 
-def _versiones(rutas):
+def _versiones(rutas, *, tecnicas=False):
     versiones = {"Python": platform.python_version(), "plataforma": platform.platform(), "modelos_sha256": {}}
     for paquete in ("SeAIScan", "rapidocr", "torch", "torchvision", "ultralytics",
                     "ultralytics-opencv-headless", "opencv-python-headless", "numpy", "av"):
         try:
             versiones[paquete] = version(paquete)
         except PackageNotFoundError:
-            continue
+            if tecnicas:
+                versiones[paquete] = None
     for ruta in rutas:
         try:
             info = ruta.stat()
             firma = _firma(ruta, info.st_size, info.st_mtime_ns)
         except OSError as exc:
-            firma = f"No disponible: {exc}"
+            firma = None if tecnicas else f"No disponible: {exc}"
+            if tecnicas:
+                versiones.setdefault("errores_modelos", {})[ruta.name] = str(exc)
         versiones["modelos_sha256"][ruta.name] = firma
     return versiones
 
@@ -118,10 +123,11 @@ class CoordinadorGeneral:
             raise ValueError("Ámbito desconocido.")
         operacion = registros.cargar().resolve()
         tecnica = Path(carpeta_tecnica or registros.RAIZ / "Datos" / "Laboratorio").resolve()
-        if operacion == tecnica:
+        if ambito == "laboratorio" and (tecnica.is_relative_to(operacion) or operacion.is_relative_to(tecnica)):
             raise ValueError("Operación y Laboratorio requieren carpetas independientes.")
         self.ambito = ambito
         self.registros = MotorRegistros(tecnica if ambito == "laboratorio" else operacion, ambito=ambito)
+        self.registro_tecnico = self.registros.registro_desde_principal(tecnica) if ambito == "operacion" else None
         self._config_ocr = config_ocr or ocr.cargar()
         self._seguimiento = seguimiento or load_tracking_settings()
         self._captura = load_capture_settings()
@@ -214,14 +220,18 @@ class CoordinadorGeneral:
                             asociar_activa=False, foto=foto)
 
     def procesar_foto(self, ruta, contexto: ContextoIntento, opciones=OpcionesReconocimiento(),
-                      *, fecha=None, abrir_inspeccion=False) -> Future[ResultadoIntento]:
-        return self._enviar(self._procesar, contexto, opciones, ruta=Path(ruta).absolute(), fecha=fecha,
-                            abrir_inspeccion=abrir_inspeccion)
+                      *, fecha=None, abrir_inspeccion=False, disparo="manual", preferencias=None) -> Future[ResultadoIntento]:
+        return self._enviar(self._procesar_captura, contexto, opciones, ruta=Path(ruta).absolute(), fecha=fecha,
+                            abrir_inspeccion=abrir_inspeccion, disparo=disparo, preferencias=preferencias)
 
     def capturar(self, flujo: VideoStream, camara: CameraSettings, contexto: ContextoIntento,
-                 opciones=OpcionesReconocimiento(), *, abrir_inspeccion=False) -> Future[ResultadoIntento]:
-        return self._enviar(self._procesar, contexto, opciones, flujo=flujo, camara=camara,
-                            abrir_inspeccion=abrir_inspeccion)
+                 opciones=OpcionesReconocimiento(), *, abrir_inspeccion=False, disparo="manual",
+                 preferencias=None) -> Future[ResultadoIntento]:
+        observacion = (self.video.observacion_objetivo() if self.video and self.registro_tecnico
+                       and self.registro_tecnico.jornada else None)
+        return self._enviar(self._procesar_captura, contexto, opciones, flujo=flujo, camara=camara,
+                            abrir_inspeccion=abrir_inspeccion, disparo=disparo, preferencias=preferencias,
+                            observacion=observacion)
 
     def _enviar(self, trabajo, *args, **kwargs):
         return self._encolar(self._cola, trabajo, *args, **kwargs)
@@ -239,18 +249,72 @@ class CoordinadorGeneral:
         return self._enviar(self.registros.iniciar_sesion, nombre)
 
     def finalizar_inspeccion(self, id_):
-        return self._enviar(self.registros.finalizar_sesion, id_)
+        def finalizar():
+            self.registros.finalizar_sesion(id_)
+            if self.registro_tecnico and self.registro_tecnico.jornada:
+                # La lectura operativa ya está confirmada. El error de entrega queda en el estado técnico.
+                try:
+                    self.registro_tecnico.reintentar()
+                except Exception:
+                    pass
+        return self._transicion(finalizar)
+
+    def _transicion(self, accion):
+        """Delimita capturas y ediciones aceptadas antes y después del cambio de estado."""
+        if self._ediciones is self._cola:
+            return self._enviar(accion)
+        with self._lock:
+            if self._cierre is not None:
+                raise RuntimeError("El coordinador se está cerrando.")
+            ediciones = self._ediciones.submit(lambda: None)
+            def cambiar():
+                ediciones.result()
+                return accion()
+            futuro = self._cola.submit(cambiar)
+            self._ediciones.submit(futuro.exception)
+            return futuro
+
+    def jornadas_compatibles(self):
+        return self._enviar(self._registro_operativo().compatibles)
+
+    def _registro_operativo(self):
+        if self.registro_tecnico is None:
+            raise ValueError("El registro técnico de Principal requiere un coordinador operativo.")
+        return self.registro_tecnico
+
+    def iniciar_registro_tecnico(self, *, nombre=None, jornada=None):
+        registro = self._registro_operativo()
+        return self._transicion(lambda: registro.iniciar(
+            nombre=nombre, jornada=jornada, entorno=self.entorno_evaluacion()))
+
+    def finalizar_registro_tecnico(self):
+        return self._transicion(self._registro_operativo().finalizar)
+
+    def consultar_reapertura_tecnica(self):
+        return self._editar(self._registro_operativo().vinculacion_disponible)
+
+    def historial_inspecciones(self):
+        def consultar():
+            sesiones, grupos = self.registros.panel_camiones()
+            return sesiones, grupos, *self.registro_tecnico.inspecciones_vinculadas()
+        return self._editar(consultar)
+
+    def consultar_cierre_tecnico(self):
+        return self._editar(self._registro_operativo().cierre_solicitado)
+
+    def recuperar_registro_tecnico(self):
+        return self._transicion(self._registro_operativo().recuperar)
 
     def registrar_pendiente(self, intento_id, tipo, motivo):
         return self._enviar(self.registros.guardar_pendiente, tipo, motivo, intento_id=intento_id)
 
-    def completar_pendiente(self, lectura_id, codigo, *, tipo=None, motivo="Ingreso manual del código"):
+    def completar_pendiente(self, lectura_id, codigo, *, tipo=None, motivo=""):
         return self._enviar(self.registros.completar_pendiente, lectura_id, codigo, tipo=tipo, motivo=motivo)
 
     def agregar_manual(self, intento_id, codigo, tipo):
         return self._editar(self.registros.guardar_manual, codigo, tipo, intento_id=intento_id)
 
-    def corregir(self, lectura_id, codigo, tipo, motivo, *, incluir_en_camion=False):
+    def corregir(self, lectura_id, codigo, tipo, motivo="", *, incluir_en_camion=False):
         return self._editar(self.registros.corregir, lectura_id, codigo, tipo, motivo,
                             incluir_en_camion=incluir_en_camion)
 
@@ -282,43 +346,84 @@ class CoordinadorGeneral:
                 self._cierre = Future()
                 self._cierre.set_running_or_notify_cancel()
                 self._cola.submit(self._liberar)
-                self._cola.shutdown(wait=False)
             return self._cierre
 
     def _liberar(self):
         try:
             if self._ediciones is not self._cola:
+                self._ediciones.submit(lambda: None).result()
+            if self.registro_tecnico and self.registro_tecnico.en_memoria:
+                with self._lock:
+                    futuro, self._cierre = self._cierre, None
+                futuro.set_exception(RuntimeError("Hay registros técnicos guardados únicamente en memoria."))
+                return
+            self._cola.shutdown(wait=False)
+            if self._ediciones is not self._cola:
                 self._ediciones.shutdown(wait=True)
             self.detector.close()
             self._reconocimiento.cerrar()
             self._reconocimiento = self._ocr = None
+            if self.registro_tecnico:
+                self.registro_tecnico.cerrar()
         except Exception as exc:
             self._cierre.set_exception(exc)
         else:
             self._cierre.set_result(None)
 
-    def _procesar(self, contexto, opciones, *, ruta=None, fecha=None, flujo=None, camara=None, abrir_inspeccion=False):
+    def _configuracion(self, opciones):
+        metodo = "Original + recortes YOLO" if opciones.metodo == RECORTES else opciones.metodo
+        return dict(ambito=self.ambito, metodo=metodo, ajustes=asdict(opciones.ajustes),
+                    automatica=opciones.automatica, captura=asdict(opciones.captura or self._captura),
+                    ocr=asdict(self._config_ocr), seguimiento=asdict(self._seguimiento),
+                    identificadores=asdict(self._identificadores.config))
+
+    def _versiones_modelos(self, opciones):
+        modelos = [self._ocr.modelos / Path(recurso).name for recurso in RECURSOS]
+        if opciones.metodo != ORIGINAL:
+            modelos.append(MODEL_PATH)
+        return _versiones(modelos, tecnicas=self.ambito == "laboratorio" or bool(
+            self.registro_tecnico and self.registro_tecnico.jornada))
+
+    def entorno_evaluacion(self, opciones=OpcionesReconocimiento()):
+        hardware = dict(arquitectura=platform.machine() or None, procesador=platform.processor() or None,
+                        cpu_logicas=os.cpu_count(), gpu_cuda=None)
+        versiones = self._versiones_modelos(opciones)
+        try:
+            import torch
+            versiones["runtime_cuda"] = torch.version.cuda
+            hardware["gpu_cuda"] = [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]
+        except Exception as exc:
+            hardware["error_consulta_cuda"] = _motivo(exc)
+        return dict(configuracion=self._configuracion(opciones), versiones=versiones, hardware=hardware)
+
+    def _procesar_captura(self, *args, **kwargs):
+        if self.registro_tecnico:
+            with self.registro_tecnico.captura():
+                return self._procesar(*args, **kwargs)
+        return self._procesar(*args, **kwargs)
+
+    def _procesar(self, contexto, opciones, *, ruta=None, fecha=None, flujo=None, camara=None, abrir_inspeccion=False,
+                  disparo="manual", preferencias=None, observacion=None):
         inicio = perf_counter()
         captura = opciones.captura or self._captura
         integrado = opciones.metodo == RECORTES
-        metodo = "Original + recortes YOLO" if integrado else opciones.metodo
-        configuracion = dict(ambito=self.ambito, metodo=metodo, ajustes=asdict(opciones.ajustes),
-                             automatica=opciones.automatica, captura=asdict(captura),
-                             ocr=asdict(self._config_ocr), seguimiento=asdict(self._seguimiento),
-                             identificadores=asdict(self._identificadores.config),
-                             tipo_previsto=contexto.tipo_previsto)
+        configuracion = self._configuracion(opciones)
+        configuracion["tipo_previsto"] = contexto.tipo_previsto
         if camara is not None:
             configuracion["camara"] = asdict(camara)
+        if self.registro_tecnico and self.registro_tecnico.jornada:
+            entrada = (EntradaEvaluacion(Fuente.FOTO, str(ruta)) if ruta is not None else
+                       EntradaEvaluacion(Fuente.CAMARA, camara.host, observacion_seguimiento=observacion))
+            configuracion["entrada_principal"] = dict(asdict(entrada), aplicacion="Principal", disparo=disparo,
+                serie_provisional=contexto.objetivo_id, jornada_operativa=contexto.jornada_id,
+                preferencias=preferencias)
         traza = TrazaIntento(configuracion)
         fuente = str(ruta) if ruta is not None else "cámara"
         intento, sesion = self.registros.iniciar_intento(contexto, fuente, traza, abrir_inspeccion=abrir_inspeccion)
         original = numero = informe = None
         lecturas, pendientes = [], []
-        modelos = [self._ocr.modelos / Path(recurso).name for recurso in RECURSOS]
-        if opciones.metodo != ORIGINAL:
-            modelos.append(MODEL_PATH)
         try:
-            traza.versiones = _versiones(modelos)
+            traza.versiones = self._versiones_modelos(opciones)
         except Exception as exc:
             traza.incidencias.append(Incidencia("versiones", _motivo(exc)))
         etapa = "adquisición"
@@ -365,17 +470,27 @@ class CoordinadorGeneral:
         if ruta is not None:
             traza.configuracion["origen_fecha"] = "aportada" if fecha else "ingreso"
             fecha = fecha or datetime.now().astimezone()
-            original, numero = self.registros.archivar_foto_intento(intento, ruta, fecha,
+            original, numero = self.registros.archivar_foto_intento(intento, ruta, fecha, traza=traza,
                                                                     origen_fecha=traza.configuracion["origen_fecha"])
         else:
             with _medir(traza, "captura_camara"):
                 foto = capture_photo(flujo, camara)
             fecha = foto.acquired_at
             traza.configuracion.update(canal_efectivo=foto.channel, origen_fecha="captura")
+            if self.ambito == "laboratorio" or "entrada_principal" in traza.configuracion:
+                traza.configuracion.update(resolucion=foto.resolution, canales=foto.pixels.shape[2],
+                                           fps=None)
+                try:
+                    vista = flujo.snapshot()
+                    if vista.channel == foto.channel:
+                        traza.configuracion["fps"] = vista.fps
+                        traza.configuracion["decodificador_efectivo"] = vista.device
+                except Exception as exc:
+                    traza.incidencias.append(Incidencia("metadatos del flujo", _motivo(exc)))
             with TemporaryDirectory() as temporal:
                 ruta = Path(temporal) / "captura.jpg"
                 save_original(foto, ruta)
-                original, numero = self.registros.archivar_foto_intento(intento, ruta, fecha)
+                original, numero = self.registros.archivar_foto_intento(intento, ruta, fecha, traza=traza)
         return original, numero
 
     @staticmethod

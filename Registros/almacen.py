@@ -3,13 +3,15 @@ import hashlib
 import json
 import os
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from uuid import uuid4
 from zipfile import ZipFile
 
 from Identificadores.reglas import normalizar_patente
+from Registros.esquema_campo import instalar as instalar_campo, instalar_origen_principal
 from Registros.seleccion import codigo_vigente
 
 BASE = "registros.sqlite3"
@@ -85,6 +87,8 @@ class Almacen:
         if ambito not in ("operacion", "laboratorio"):
             raise ValueError("Ámbito de Registros desconocido.")
         self.carpeta = Path(carpeta).resolve()
+        self.ambito = ambito
+        self.observador = None
         self.carpeta.mkdir(parents=True, exist_ok=True)
         with self.transaccion(escribir=True) as repo:
             db = repo.db
@@ -92,7 +96,7 @@ class Almacen:
             if version == 0 and not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
                 for sentencia in ESQUEMA:
                     db.execute(sentencia)
-            elif version not in (1, 2, 3, 4, 5) or not db.execute(
+            elif version not in (1, 2, 3, 4, 5, 6, 7, 8, 9) or not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='view' AND name='resumen'"
             ).fetchone():
                 raise ValueError(f"Base de Registros desconocida o versión incompatible ({version}).")
@@ -142,16 +146,55 @@ class Almacen:
                 db.execute("ALTER TABLE intentos ADD COLUMN sesion_original_id INTEGER")
                 db.execute("UPDATE intentos SET sesion_original_id=sesion_id")
                 db.execute("PRAGMA user_version=5")
+            if ambito == "laboratorio" and version < 6:
+                instalar_campo(db)
+                db.execute("PRAGMA user_version=6")
+            if ambito == "laboratorio" and version < 7:
+                db.execute("""CREATE TABLE ediciones_jornada (
+                    id INTEGER PRIMARY KEY, jornada TEXT NOT NULL REFERENCES jornadas, instante TEXT NOT NULL,
+                    operador TEXT NOT NULL, anterior TEXT NOT NULL, posterior TEXT NOT NULL)""")
+                db.execute("PRAGMA user_version=7")
+            if version < 8:
+                if ambito == "laboratorio":
+                    instalar_origen_principal(db)
+                else:
+                    db.execute("CREATE TABLE identidad_operativa (id TEXT PRIMARY KEY)")
+                    db.execute("INSERT INTO identidad_operativa VALUES (?)", (uuid4().hex,))
+                    db.execute("""CREATE TABLE envios_tecnicos (orden INTEGER PRIMARY KEY AUTOINCREMENT,
+                        evento TEXT UNIQUE NOT NULL, jornada TEXT NOT NULL, destino TEXT NOT NULL, datos TEXT NOT NULL)""")
+                    db.execute("""CREATE TABLE archivos_por_enviar (evento TEXT REFERENCES envios_tecnicos(evento)
+                        ON DELETE CASCADE, archivo TEXT REFERENCES archivos, PRIMARY KEY(evento,archivo))""")
+                    db.execute("CREATE INDEX pendientes_archivo ON archivos_por_enviar(archivo)")
+                db.execute("PRAGMA user_version=8")
+            if version < 9:
+                if ambito == "laboratorio":
+                    db.execute("ALTER TABLE registro_principal ADD COLUMN cierre TEXT")
+                    db.execute("ALTER TABLE registro_principal ADD COLUMN carpeta TEXT")
+                    db.execute("CREATE TABLE jornadas_eliminadas (id TEXT PRIMARY KEY)")
+                else:
+                    db.execute("""CREATE TABLE cierres_tecnicos (destino TEXT, jornada TEXT, periodo INTEGER,
+                        PRIMARY KEY(destino,jornada,periodo))""")
+                db.execute("PRAGMA user_version=9")
 
     @contextmanager
-    def transaccion(self, *, escribir=False):
-        with closing(sqlite3.connect(self.carpeta / BASE, timeout=15, isolation_level=None)) as db:
+    def transaccion(self, *, escribir=False, observar=True):
+        observador = self.observador if escribir and observar else None
+        with observador.escritura if observador else nullcontext():
+            with self._transaccion(escribir, observador) as repo:
+                yield repo
+
+    @contextmanager
+    def _transaccion(self, escribir, observador):
+        with closing(sqlite3.connect(self.carpeta / BASE, timeout=15, isolation_level=None, uri=True)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE" if escribir else "BEGIN")
-            repo = Repositorio(db, self.carpeta)
+            repo = Repositorio(db, self.carpeta, self.ambito)
+            if observador:
+                repo.archivos_reservados = observador.archivos_reservados()
             try:
                 yield repo
+                envio = observador.preparar(repo) if observador else None
                 db.commit()
             except BaseException:
                 # Aún tenemos el bloqueo de escritura. Ningún otro escritor usa estos archivos.
@@ -162,6 +205,8 @@ class Almacen:
                     finally:
                         db.rollback()
                 raise
+        if envio:
+            observador.publicar(envio)
 
     def destino_salida(self, ruta):
         destino = Path(ruta).resolve()
@@ -209,9 +254,15 @@ def ruta_evidencia(carpeta, relativa):
 
 
 class Repositorio:
-    def __init__(self, db, carpeta):
+    def __init__(self, db, carpeta, ambito="operacion"):
         self.db = db
         self.carpeta = carpeta
+        self.ambito = ambito
+        self.intentos_modificados = []
+        self.anotaciones = []
+        self.bajas = []
+        self.sugerencias_seleccion = {}
+        self.archivos_reservados = set()
         self.nuevos = []
         self.fuentes = {}
 
@@ -283,14 +334,20 @@ class Repositorio:
     def enlazar_intento(self, lectura, intento, candidato=None, recorte=None):
         self.db.execute("INSERT INTO lecturas_intento VALUES (?,?,?,?)", (lectura, intento, candidato, recorte))
 
+    def verificar(self, referencia, estado="verificado", intento=None):
+        return self.db.execute("""INSERT INTO verificaciones(jornada,objetivo,instante,operador,codigos,estado,intento)
+            VALUES (?,?,?,?,?,?,?)""", (referencia.jornada_id, referencia.objetivo_id, ahora(), referencia.operador,
+            serializar(referencia.codigos), estado, intento)).lastrowid
+
     def evidencia(self, lectura_id, rol, nombre, clave, limites):
         self.db.execute("INSERT INTO evidencias(lectura_id,rol,nombre,archivo,limites) VALUES (?,?,?,?,?)",
                         (lectura_id, rol, nombre, clave, serializar(limites) if limites else None))
 
     def anotar(self, entidad, id_, accion, antes=None, despues=None, motivo=""):
         columna = {"lectura": "lectura_id", "sesion": "sesion_id", "grupo": "grupo_id"}[entidad]
-        self.db.execute(f"""INSERT INTO historial(instante,accion,{columna},anterior,posterior,motivo)
+        fila = self.db.execute(f"""INSERT INTO historial(instante,accion,{columna},anterior,posterior,motivo)
             VALUES (?,?,?,?,?,?)""", (ahora(), accion, id_, serializar(antes), serializar(despues), motivo))
+        self.anotaciones.append(fila.lastrowid)
 
     def listar(self, f, inicio=None, fin=None, *, codigo_pendiente=None, con_seleccion=False):
         filtros = []
@@ -337,6 +394,7 @@ class Repositorio:
             WHERE l.id IN (SELECT value FROM json_each(?)) ORDER BY l.id""", (serializar(ids),))
 
     def eliminar_lecturas(self, ids):
+        self.bajas.extend(("lectura", i) for i in ids)
         seleccion = serializar(ids)
         archivos = self.filas("""SELECT DISTINCT archivo FROM evidencias
             WHERE lectura_id IN (SELECT value FROM json_each(?)) AND archivo IS NOT NULL""", (seleccion,))
@@ -351,6 +409,7 @@ class Repositorio:
         return {fila["archivo"] for fila in archivos}
 
     def eliminar_inspecciones(self, ids):
+        self.bajas.extend(("sesion", i) for i in ids)
         seleccion = serializar(ids)
         activas = self.filas("""SELECT DISTINCT i.sesion_id AS id FROM intentos i
             WHERE i.estado='en curso' AND i.sesion_id IN (SELECT value FROM json_each(?))
@@ -380,11 +439,13 @@ class Repositorio:
         return len(lecturas), archivos
 
     def retirar_archivos_huerfanos(self, archivos):
-        return [fila[0] for fila in self.db.execute("""DELETE FROM archivos
+        protegidos = ("AND NOT EXISTS (SELECT 1 FROM archivos_por_enviar WHERE archivo=archivos.sha256)"
+                      if self.ambito == "operacion" else "")
+        return [fila[0] for fila in self.db.execute(f"""DELETE FROM archivos
             WHERE sha256 IN (SELECT value FROM json_each(?))
             AND NOT EXISTS (SELECT 1 FROM evidencias WHERE archivo=archivos.sha256)
             AND NOT EXISTS (SELECT 1 FROM intentos WHERE archivo=archivos.sha256)
-            RETURNING ruta""", (serializar(sorted(archivos)),))]
+            {protegidos} RETURNING ruta""", (serializar(sorted(set(archivos) - self.archivos_reservados)),))]
 
     def detalle(self, id_):
         fila = self.lectura(id_)
@@ -413,21 +474,34 @@ class Repositorio:
                 fila[campo] = json.loads(fila[campo])
         return filas
 
-    def modificar(self, id_, cambios, accion, motivo="", *, confirmar=False):
+    def modificar(self, id_, cambios, accion, motivo="", *, confirmar=False, codigo_ingresado=None):
         actual = self.lectura(id_)
         antes = {k: actual[k] for k in cambios}
+        posterior = cambios
+        formato = (accion == "corrección manual" and antes["tipo"] == cambios["tipo"] == "Patente"
+                   and codigo_vigente(antes["codigo"], antes["tipo"]) == cambios["codigo"]
+                   and (antes["codigo"] != cambios["codigo"] or
+                        (codigo_ingresado is not None and codigo_ingresado != antes["codigo"])))
+        if formato:
+            posterior = dict(cambios, tipo_cambio="formato", codigo_ingresado=codigo_ingresado)
+        elif codigo_ingresado is not None and antes["tipo"] == cambios["tipo"] and antes["codigo"] != cambios["codigo"]:
+            posterior = dict(cambios, tipo_cambio="caracteres", codigo_ingresado=codigo_ingresado)
         if antes != cambios:
             permitidos = {"codigo", "tipo", "estado", "sesion_id", "grupo_id"}
             if not cambios.keys() <= permitidos:
                 raise ValueError("Campo de lectura desconocido.")
             campos = ",".join(f"{k}=?" for k in cambios)
             self.db.execute(f"UPDATE lecturas SET {campos} WHERE id=?", (*cambios.values(), id_))
-            self.anotar("lectura", id_, accion, antes, cambios, motivo)
+            self.anotar("lectura", id_, accion, antes, posterior, motivo)
+        elif formato:
+            self.anotar("lectura", id_, accion, antes, posterior, motivo)
         elif confirmar:
             self.anotar("lectura", id_, "confirmación manual", antes, cambios, motivo)
+        return posterior
 
     def activa(self):
-        fila = self.db.execute("SELECT id FROM sesiones WHERE fin IS NULL").fetchone()
+        condicion = " AND principal=0" if self.ambito == "laboratorio" else ""
+        fila = self.db.execute("SELECT id FROM sesiones WHERE fin IS NULL" + condicion).fetchone()
         return fila[0] if fila else None
 
     def colecciones(self, entidad):

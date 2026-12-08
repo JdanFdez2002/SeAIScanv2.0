@@ -22,6 +22,14 @@ Desde la etapa 08.4.1, el reconocimiento automático combina el OCR de la foto c
 
 Desde la etapa 08.4.2, Principal muestra las evidencias por intento y usa el coordinador para solicitar correcciones y eliminaciones. Registros aplica las modificaciones en transacciones SQLite y conserva los archivos con referencias vigentes. El archivado futuro requerirá definir retención, almacenamiento y restauración antes de incorporarlo al flujo operativo. [API y persistencia de Registros](../Registros/README.md)
 
+En la etapa 09.1, Laboratorio compone el coordinador con el ámbito técnico de Registros. Cada camión utiliza una sesión del almacén técnico. La relación entre una captura y sus objetivos admite varios objetivos físicos, con historial de revisión. Las referencias comprobadas se incorporan por una API de campo separada del procesamiento. [API y modelo de datos de Laboratorio](../Laboratorio/README.md)
+
+Principal y Laboratorio comparten el panel de inspección, las tarjetas de identificadores y el buscador de candidatos de `Interfaz.inspeccion`. Cada aplicación conecta las acciones a su API de almacenamiento. En Laboratorio, la selección operativa y las referencias verificadas tienen historiales independientes. [Operación y revisión de campo](../Laboratorio/README.md)
+
+Desde la etapa 09.2.2, Principal activa la entrega técnica a través de `CoordinadorGeneral`. Registros conserva en el almacén operativo una cola de eventos confirmados junto con el cambio operativo y retiene las evidencias hasta su entrega. El trabajador aplica cada evento al almacén técnico en una transacción que incluye su identificador de recepción. Si el proceso termina entre esa confirmación y el acuse en origen, el siguiente envío del mismo evento se reconoce como entregado. Las evidencias se copian al inventario técnico por huella y los cambios hechos desde Laboratorio actúan sobre su propio almacén.
+
+Las colas del coordinador delimitan el inicio y el cierre del registro y el cambio de inspección. Laboratorio consulta instantáneas SQLite mientras Principal trabaja. La proyección reutiliza las salidas y metadatos obtenidos durante el procesamiento original. Un intento conserva su procedencia aun si carece de inspección, y una revisión de campo determina qué objetivo físico corresponde a la evidencia. [Operación desde Principal](../Principal/README.md#registrar-una-jornada-técnica)
+
 ## GPU y portabilidad
 
 - Priorizar CUDA para la inferencia de modelos compatibles. Evaluar NVDEC para la decodificación RTSP y usar la GPU en el procesamiento de imágenes cuando exista una mejora real de rendimiento.

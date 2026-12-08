@@ -189,7 +189,7 @@ class Ventana(QMainWindow):
         form.addRow("Lectura original", QLabel(c.texto_original))
         form.addRow("Texto confirmado", texto)
         form.addRow("Clasificación", clase)
-        form.addRow("Motivo de la revisión", motivo)
+        form.addRow("Motivo de la revisión (opcional)", motivo)
         botones_dialogo(dialogo, form)
         while dialogo.exec():
             try:

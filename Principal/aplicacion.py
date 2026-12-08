@@ -9,7 +9,7 @@ from PySide6.QtCore import QEvent, QSettings, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QImageReader
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout,
-    QInputDialog, QLabel, QLineEdit, QMainWindow, QPushButton,
+    QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
     QSplitter, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 from Compartido.camara import CHANNELS
@@ -18,6 +18,7 @@ from Configuracion.camara import load_camera_settings, save_camera_settings
 from Coordinador import ContextoIntento, CoordinadorGeneral
 from Principal.configuracion import Preferencias
 from Principal.lecturas import Lecturas
+from Interfaz.fotografia import VisorFotografia
 from Interfaz.componentes import Seccion, aplicar_tema, boton, mensaje, texto_estado
 from Seguimiento.vista import MOTIONS, VideoPreview
 
@@ -38,6 +39,10 @@ class Principal(QMainWindow):
         self.futuros = []
         self.cerrando = self.listo_cierre = self.cambiando = False
         self.avanzar_al_terminar = False
+        self.cambio_tecnico = False
+        self.consulta_cierre = self.cierre_motor = self.guardado_cierre = None
+        self.vinculo_mostrado = None
+        self.proxima_revision = 0
         self.nuevo_objetivo()
         self.camara = load_camera_settings()
         self.tabs = QTabWidget()
@@ -89,6 +94,15 @@ class Principal(QMainWindow):
         barra.addWidget(self.conexion)
         barra.addWidget(self.local)
         barra.addStretch()
+        self.resumen_tecnico = QLabel()
+        self.resumen_tecnico.setTextFormat(Qt.TextFormat.PlainText)
+        self.resumen_tecnico.setWordWrap(True)
+        barra.addWidget(self.resumen_tecnico)
+        self.reintento = self.boton("Recuperar pendientes", self.recuperar_tecnico)
+        self.reintento.hide()
+        barra.addWidget(self.reintento)
+        self.registrar = self.boton("Registrar jornada técnica", self.jornada_tecnica)
+        barra.addWidget(self.registrar)
         self.fuente = QLabel("Fuente local, Seleccione una fotografía")
         self.fuente.setWordWrap(True)
         layout.addWidget(self.fuente)
@@ -110,6 +124,8 @@ class Principal(QMainWindow):
         centro.addStretch()
         self.fuentes.addWidget(local)
         self.fuentes.addWidget(self.visor)
+        self.fotografia = VisorFotografia()
+        self.fuentes.addWidget(self.fotografia)
         col.addWidget(self.fuentes, 1)
         self.estado = QLabel("Seguimiento desactivado")
         self.estado.setWordWrap(True)
@@ -185,6 +201,83 @@ class Principal(QMainWindow):
     def esperar(self, futuro, listo=None, siempre=None):
         self.futuros.append((futuro, listo, siempre))
 
+    def jornada_tecnica(self):
+        if self.cambio_tecnico:
+            return
+        self.cambio_tecnico = True
+        if self.servicio.registro_tecnico.jornada:
+            self.esperar(self.servicio.finalizar_registro_tecnico(),
+                         lambda _: self.aviso("Jornada técnica finalizada."), self.fin_cambio_tecnico)
+            return
+
+        def elegir(jornadas):
+            opciones = ["Crear nueva jornada"] + [
+                f"{j['fecha']}, {j['nombre']} ({j['id']})" for j in jornadas]
+            elegida, ok = QInputDialog.getItem(self, "Registrar jornada técnica", "Jornada de evaluación",
+                                               opciones, editable=False)
+            if not ok:
+                return
+            if elegida == opciones[0]:
+                nombre, ok = QInputDialog.getText(self, "Crear jornada técnica", "Nombre de la jornada")
+                if not ok or not nombre.strip():
+                    return
+                futuro = self.servicio.iniciar_registro_tecnico(nombre=nombre.strip())
+            else:
+                futuro = self.servicio.iniciar_registro_tecnico(jornada=jornadas[opciones.index(elegida) - 1]["id"])
+            self.inicio_tecnico = futuro
+            self.esperar(futuro, siempre=self.fin_cambio_tecnico)
+
+        self.inicio_tecnico = None
+        self.esperar(self.servicio.jornadas_compatibles(), elegir,
+                     lambda: self.fin_cambio_tecnico() if self.inicio_tecnico is None else None)
+
+    def fin_cambio_tecnico(self):
+        self.cambio_tecnico = False
+
+    def recuperar_tecnico(self):
+        if not self.cambio_tecnico:
+            self.cambio_tecnico = True
+            self.esperar(self.servicio.recuperar_registro_tecnico(),
+                         lambda _: self.aviso("Envíos técnicos recuperados."), self.fin_cambio_tecnico)
+
+    def mostrar_registro_tecnico(self):
+        registro = self.servicio.registro_tecnico
+        vinculo = (registro.jornada, registro.periodo if registro.jornada else None)
+        if not self.cambio_tecnico and monotonic() >= self.proxima_revision:
+            if self.consulta_cierre is None:
+                self.consultando_vinculo = vinculo
+                self.consulta_cierre = (self.servicio.consultar_cierre_tecnico() if registro.jornada
+                                       else self.servicio.consultar_reapertura_tecnica())
+            elif self.consulta_cierre.done():
+                consulta, self.consulta_cierre = self.consulta_cierre, None
+                self.proxima_revision = monotonic() + 2
+                if consulta.exception():
+                    self.aviso(consulta.exception())
+                elif consulta.result() and vinculo == self.consultando_vinculo:
+                    if registro.jornada:
+                        self.jornada_tecnica()
+                    else:
+                        self.cambio_tecnico = True
+                        self.esperar(self.servicio.recuperar_registro_tecnico(), siempre=self.fin_cambio_tecnico)
+        firma = (registro.jornada, registro.contadores[0])
+        if firma != self.vinculo_mostrado:
+            self.vinculo_mostrado = firma
+            if self.tabs.currentWidget() is self.historial:
+                self.historial.actualizar()
+        self.registrar.setText("Finalizar registro técnico" if registro.jornada else "Registrar jornada técnica")
+        self.registrar.setEnabled(not self.cambio_tecnico)
+        self.reintento.setEnabled(not self.cambio_tecnico)
+        self.reintento.setVisible(bool(registro.error or (registro.pendientes and not registro.jornada)))
+        partes = []
+        if registro.jornada:
+            camiones, capturas, lecturas = registro.contadores
+            partes.append(f"{registro.nombre}, {camiones} inspecciones, {capturas} capturas, {lecturas} lecturas")
+        if registro.pendientes:
+            partes.append(f"Envíos pendientes de guardar: {registro.pendientes}")
+        if registro.error:
+            partes.append(f"Fallo de registro técnico: {registro.error}")
+        self.resumen_tecnico.setText("\n".join(partes))
+
     def aviso(self, texto):
         self.statusBar().showMessage(str(texto), 15000)
 
@@ -217,6 +310,7 @@ class Principal(QMainWindow):
             return
         if not self.servicio:
             return
+        self.mostrar_registro_tecnico()
         vivo = self.video
         lista = False
         disponible = ()
@@ -310,11 +404,6 @@ class Principal(QMainWindow):
         if ruta:
             lector = QImageReader(ruta)
             lector.setAutoTransform(True)
-            dimensiones = lector.size()
-            if dimensiones.isValid():
-                limite = self.screen().availableGeometry().size()
-                if dimensiones.width() > limite.width() or dimensiones.height() > limite.height():
-                    lector.setScaledSize(dimensiones.scaled(limite, Qt.AspectRatioMode.KeepAspectRatio))
             imagen = lector.read()
             if imagen.isNull():
                 self.aviso(lector.errorString())
@@ -322,8 +411,9 @@ class Principal(QMainWindow):
             if self.video:
                 self.desconectar()
             self.foto = ruta
-            self.fuentes.setCurrentWidget(self.visor)
-            self.visor.show_photo(imagen)
+            self.fuentes.setCurrentWidget(self.fotografia)
+            self.fotografia.cargar(imagen)
+            self.fotografia.lienzo.setFocus()
             self.fuente.setText(f"Fotografía local, {ruta}")
             self.estado.setText("Fuente local, Use Capturar y leer")
 
@@ -381,8 +471,12 @@ class Principal(QMainWindow):
         self.captura_auto = automatica
         self.ultima_captura = monotonic()
         self.intentos += 1
-        self.trabajo = (self.servicio.procesar_foto(self.foto, contexto, abrir_inspeccion=abrir) if self.foto else
-                        self.servicio.capturar(self.video.flujo, self.camara, contexto, abrir_inspeccion=abrir))
+        parametros = dict(abrir_inspeccion=abrir, disparo="automático" if automatica else "manual",
+                          preferencias=dict(inicio_automatico=self.inicio_automatico(),
+                                            limite=int(self.prefs.value("limite", 3)),
+                                            espera=int(self.prefs.value("espera", 5))))
+        self.trabajo = (self.servicio.procesar_foto(self.foto, contexto, **parametros) if self.foto else
+                        self.servicio.capturar(self.video.flujo, self.camara, contexto, **parametros))
         self.proceso.setText("Procesando captura…")
         def terminado(intento):
             if abrir:
@@ -587,8 +681,34 @@ class Principal(QMainWindow):
         if not self.arranque.done():
             return
         if not self.arranque.exception():
-            cierre = self.arranque.result().cerrar()
+            servicio = self.arranque.result()
+            if self.guardado_cierre:
+                if not self.guardado_cierre.done():
+                    return
+                if self.guardado_cierre.exception():
+                    self.aviso(self.guardado_cierre.exception())
+                self.guardado_cierre = None
+            if self.cierre_motor is None:
+                self.cierre_motor = servicio.cerrar()
+            cierre = self.cierre_motor
             if not cierre.done():
+                return
+            if cierre.exception() and servicio.registro_tecnico.en_memoria:
+                self.timer.stop()
+                botones = QMessageBox.StandardButton
+                cantidad = servicio.registro_tecnico.en_memoria
+                respuesta = mensaje(self, "Registros técnicos pendientes",
+                    f"Hay {cantidad} envíos guardados únicamente en memoria. "
+                    "Reintente su almacenamiento o cancele el cierre para continuar trabajando.",
+                    botones.Retry | botones.Cancel, defaultButton=botones.Cancel)
+                self.cierre_motor = None
+                if respuesta == botones.Retry:
+                    self.guardado_cierre = servicio.recuperar_registro_tecnico()
+                else:
+                    self.cerrando = False
+                    self.proceso.clear()
+                    self.abierto(servicio)
+                self.timer.start()
                 return
             if cierre.exception():
                 self.timer.stop()

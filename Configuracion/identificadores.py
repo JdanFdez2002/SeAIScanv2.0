@@ -6,7 +6,7 @@ from tempfile import NamedTemporaryFile
 
 ARCHIVO = Path(__file__).with_name("local.identificadores.json")
 PATRONES_PRECINTOS = (r"ML-?CL[0-9]{7}", r"HLK[0-9]{7}")
-PATRONES_PRECINTOS_POSIBLES = (r"[A-Z][0-9]{7}",)
+PATRONES_PRECINTOS_POSIBLES = (r"[A-Z][0-9]{7}", r"[0-9]{7}")
 PATRONES_PATENTES = ("[A-Z]{2}[0-9]{4}", "[A-Z]{4}[0-9]{2}", "[A-Z]{5}[0-9]")
 
 

@@ -1,5 +1,6 @@
 """Sesión de vídeo de operación. El consumidor llama al seguimiento desde un único hilo."""
 from time import monotonic
+from dataclasses import asdict
 
 from Camara.isapi import IsapiController
 from Camara.rtsp import VideoStream
@@ -44,6 +45,13 @@ class SesionVideo:
         self.detector.reset()
         self.lista = False
         self.flujo.select_channel(canal)
+
+    def observacion_objetivo(self):
+        seguimiento = self.tracker.snapshot()
+        resultado = seguimiento.target_result
+        if seguimiento.target is not None and resultado is not None and resultado.deadline > monotonic():
+            return dict(resultado_video=asdict(resultado), deteccion=asdict(seguimiento.target),
+                        seleccion_manual=seguimiento.manual_target)
 
     def detener(self):
         self.tracker.stop()

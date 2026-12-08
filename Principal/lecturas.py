@@ -10,8 +10,10 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 from Compartido.identificadores import Clase, Validacion
 from Compartido.registros import FiltrosRegistros
-from Interfaz.componentes import LECTURA_PROTEGIDA, TEXTO_PROTECCION, LecturaProtegida, boton, confirmar, etiqueta, tarjeta
-from Principal.paneles import HistorialInspecciones, PanelInspeccion, estado
+from Interfaz.componentes import LECTURA_PROTEGIDA, TEXTO_PROTECCION, LecturaProtegida, boton, confirmar
+from Interfaz.inspeccion import PanelInspeccion, estado, tarjeta_identificador
+from Principal.paneles import HistorialInspecciones
+from Interfaz.columnas import Columnas
 from Registros.dialogos import Correccion, Detalle, Filtros, fecha_local, llenar, seleccion, tabla
 
 COLUMNAS_ORDENABLES = (2, 3, 4, 5)
@@ -137,6 +139,8 @@ class Lecturas(QWidget):
         self.tabla.setColumnHidden(0, True)
         self.tabla.setTextElideMode(Qt.TextElideMode.ElideNone)
         encabezado = self.tabla.horizontalHeader()
+        self.columnas = Columnas(self.tabla, encabezado, identificadores=(2,),
+                                 preferencias=self.v.prefs, clave="anchos_lecturas")
         encabezado.setSectionsClickable(True)
         encabezado.sectionClicked.connect(self.ordenar)
         encabezado.setSortIndicatorShown(True)
@@ -216,7 +220,9 @@ class Lecturas(QWidget):
                         self.panel.mostrar(*datos)
                     else:
                         self.panel.mostrar(datos[0][0], datos[1])
-            self.v.esperar(self.v.servicio.panel_camiones(None if self.historial else self.v.activa), presentar)
+            futuro = (self.v.servicio.historial_inspecciones() if self.historial
+                      else self.v.servicio.panel_camiones(self.v.activa))
+            self.v.esperar(futuro, presentar)
             return
         sesion = self.inspeccion_elegida
         f = replace(self.filtro, sesion_id=sesion, codigo=self.buscar.text().strip())
@@ -240,7 +246,7 @@ class Lecturas(QWidget):
             self.filas_por_id = {r["id"]: r for r in filas}
             with QSignalBlocker(self.tabla):
                 llenar(self.tabla, [(r["id"], "", r["codigo"] or "Sin código", r["tipo"], estado_lectura(r),
-                                     fecha_local(r["instante"]), r["sesion"]) for r in filas])
+                                     fecha_local(r["instante"]), r["sesion"]) for r in filas], ajustar_columnas=False)
                 for i, r in enumerate(filas):
                     marca = self.tabla.item(i, 1)
                     marca.setFlags(marca.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
@@ -252,34 +258,16 @@ class Lecturas(QWidget):
                         for columna in range(self.tabla.columnCount()):
                             self.tabla.item(i, columna).setData(LECTURA_PROTEGIDA, True)
                         self.tabla.item(i, 2).setData(Qt.ItemDataRole.AccessibleDescriptionRole, TEXTO_PROTECCION)
-                self.tabla.resizeColumnToContents(2)
+                self.columnas.programar()
                 self.tabla.sortItems(*self.orden)
             self.sincronizar_marcas()
         self.v.esperar(self.v.servicio.consultar_operacion(f, True if self.pendientes.isChecked() else None), mostrar)
 
     def tarjeta_lectura(self, grupo, padre=None):
-        marco = tarjeta()
-        marco.setProperty("estado", estado(grupo))
-        layout = QVBoxLayout(marco)
-        layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(4)
-        codigo = etiqueta(grupo["codigo"] or "Sin código", "codigo")
-        codigo.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        cabecera = QHBoxLayout()
-        layout.addLayout(cabecera)
-        cabecera.addWidget(codigo, 1)
-        validacion = grupo["validacion"] if estado(grupo) == "Sugerido" else ""
-        layout.addWidget(etiqueta(", ".join(filter(None, (grupo["tipo"], estado(grupo), validacion)))))
-        fila = QHBoxLayout()
-        layout.addLayout(fila)
         padre = padre or self
-        fila.addWidget(boton("Corregir", lambda: self.corregir(grupo["id"], padre)))
-        if not grupo["codigo_pendiente"] and not grupo["seleccionada"]:
-            fila.addWidget(boton("Incluir", lambda: self.incluir(grupo, padre)))
-        if grupo["seleccionada"] or not grupo.get("rechazada"):
-            fila.addWidget(boton("Descartar", lambda: self.v.mutacion(
-                self.v.servicio.seleccionar_camion(grupo["ids"], grupo["sesion_id"], False))))
-        fila.addStretch(1)
+        marco, cabecera = tarjeta_identificador(grupo, lambda: self.corregir(grupo["id"], padre),
+            lambda: self.incluir(grupo, padre), lambda: self.v.mutacion(
+                self.v.servicio.seleccionar_camion(grupo["ids"], grupo["sesion_id"], False)))
         acciones = QPushButton("Más…")
         menu = QMenu(acciones)
         menu.addAction("Ver evidencia", lambda: self.detalle(grupo["id"], padre))
