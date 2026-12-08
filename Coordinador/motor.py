@@ -14,6 +14,7 @@ from threading import Lock
 from time import perf_counter
 
 from Camara.rtsp import VideoStream
+from Coordinador.video import SesionVideo
 from Captura.motor import capture_photo, save_original
 from Compartido.identificadores import Clase, Validacion
 from Compartido.integracion import ContextoIntento, Incidencia, ReferenciaVerificada, ResultadoIntento, TrazaIntento
@@ -80,38 +81,39 @@ def _motivo(exc):
 
 
 def _pendientes(informe, candidatos, previsto):
-    identificadores = [c for c in candidatos
-                       if c.clase not in (Clase.ADICIONAL, Clase.DESCONOCIDO)
-                       and c.validacion not in (Validacion.INCOMPLETO, Validacion.INCORRECTO)]
-    recortes = informe.recortes.recortes if informe and informe.recortes else ()
-    reconoce_tipo_previsto = any(previsto == Clase.DESCONOCIDO or c.clase == previsto
-                                for c in identificadores)
-    if not recortes:
-        if not reconoce_tipo_previsto:
-            original = informe.original if informe else None
-            error = (informe.error_original or informe.error_recortes) if informe else ""
-            yield None, previsto, original.texto if original else "", None, error
-        return
+    tipos = (Clase.PRECINTO, Clase.CONTENEDOR, Clase.PATENTE)
+    identificadores = [c for c in candidatos if c.clase in tipos
+                       and c.validacion in (Validacion.FORMATO, Validacion.VERIFICADO)]
     objetos = {(r.objeto, c.clase) for c in identificadores for e in c.evidencias for r in e.regiones
                if r.objeto is not None}
+    recortes = informe.recortes.recortes if informe and informe.recortes else ()
+    tipos_detectados = set()
     for i, recorte in enumerate(recortes):
-        tipo = previsto
         deteccion = recorte.deteccion
         if deteccion is None:
-            if reconoce_tipo_previsto:
-                continue
-        else:
-            if deteccion.label in Clase:
-                tipo = Clase(deteccion.label)
-            if any(objeto == i and (tipo == Clase.DESCONOCIDO or clase == tipo)
-                   for objeto, clase in objetos):
-                continue
-        yield i, tipo, recorte.resultado.texto if recorte.resultado else "", recorte.limites, recorte.error
+            continue
+        tipo = next((t for t in tipos if t.casefold() == deteccion.label.strip().casefold()), previsto)
+        tipos_detectados.add(tipo)
+        if any(objeto == i and (tipo == Clase.DESCONOCIDO or clase == tipo) for objeto, clase in objetos):
+            continue
+        motivo = f"Objeto detectado ({deteccion.label}) sin código válido asociado"
+        if recorte.error:
+            motivo = f"{motivo}. OCR: {recorte.error}"
+        yield i, tipo, recorte.resultado.texto if recorte.resultado else "", recorte.limites, motivo
+
+    if previsto in tipos_detectados or (previsto == Clase.DESCONOCIDO and tipos_detectados):
+        return
+    if not any(previsto == Clase.DESCONOCIDO or c.clase == previsto for c in identificadores):
+        original = informe.original if informe else None
+        error = (informe.error_original or informe.error_recortes) if informe else ""
+        if original is None and recortes and recortes[0].deteccion is None:
+            original = recortes[0].resultado
+        yield None, previsto, original.texto if original else "", None, error
 
 
 class CoordinadorGeneral:
     def __init__(self, *, ambito="operacion", carpeta_tecnica=None, config_ocr=None,
-                 seguimiento=None, config_identificadores=None):
+                 seguimiento=None, config_identificadores=None, edicion_en_paralelo=False):
         if ambito not in ("operacion", "laboratorio"):
             raise ValueError("Ámbito desconocido.")
         operacion = registros.cargar().resolve()
@@ -129,22 +131,109 @@ class CoordinadorGeneral:
         self.detector.configure(self._seguimiento)
         self._reconocimiento = CoordinadorOCR(self._ocr, detector=self.detector, preferencias_yolo=self._seguimiento)
         self._cola = ThreadPoolExecutor(max_workers=1, thread_name_prefix="Coordinador")
+        self._ediciones = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="Edición operativa")
+                           if edicion_en_paralelo else self._cola)
         self._cierre = None
         self._lock = Lock()
+        self.video = None
+        self._desconexion = None
+
+    def conectar_video(self, camara, clave):
+        if self._cierre is not None:
+            raise RuntimeError("El coordinador se está cerrando.")
+        if self.video or (self._desconexion and not self._desconexion.done()):
+            raise RuntimeError("Hay una sesión de cámara en curso.")
+        self.video = SesionVideo(camara, clave, self.detector, self._seguimiento)
+        return self.video
+
+    def desconectar_video(self):
+        if self.video:
+            sesion = self.video
+            sesion.detener()
+            self.video = None
+            self._desconexion = self._enviar(sesion.cerrar)
+        return self._desconexion
+
+    def consultar_operacion(self, filtros, pendientes=None):
+        def consultar():
+            return (self.registros.colecciones("sesion"),
+                    self.registros.listar(filtros, codigo_pendiente=pendientes))
+        return self._editar(consultar)
+
+    def inspeccion_activa(self):
+        def consultar():
+            return next((s["id"] for s in self.registros.colecciones("sesion") if s["fin"] is None), None)
+        return self._enviar(consultar)
+
+    def ruta_evidencia(self, relativa):
+        return self.registros.ruta_evidencia(relativa)
+
+    def detalle_lectura(self, lectura):
+        return self._editar(self.registros.detalle, lectura)
+
+    def consultar_evidencias(self, sesion):
+        return self._editar(self.registros.evidencias_inspeccion, sesion)
+
+    def evidencia_intento(self, intento, sesion=None):
+        if sesion is None:
+            return self._editar(self.registros.detalle_intento, intento)
+        return self._editar(self.registros.evidencia_intento, intento, sesion)
+
+    def eliminar_inspecciones(self, ids):
+        return self._editar(self.registros.eliminar_inspecciones, tuple(ids))
+
+    def eliminar_lecturas(self, ids):
+        return self._editar(self.registros.eliminar_lecturas, tuple(ids))
+
+    def lecturas_eliminables(self, ids):
+        return self._editar(self.registros.lecturas_eliminables, tuple(ids))
+
+    def asociar_lectura(self, lectura, sesion):
+        return self._editar(self.registros.vincular, [lectura], "sesion", sesion)
+
+    def asociar_lecturas(self, lecturas, sesion):
+        return self._editar(self.registros.vincular, tuple(lecturas), "sesion", sesion)
+
+    def panel_camiones(self, sesion=None):
+        return self._editar(self.registros.panel_camiones, sesion)
+
+    def inspecciones(self):
+        return self._editar(self.registros.colecciones, "sesion")
+
+    def exportar_operacion(self, ruta, ids, *, incluir_pendientes=True):
+        return self._editar(self.registros.exportar_operacion, ruta, tuple(ids), incluir_pendientes=incluir_pendientes)
+
+    def exportar_tecnico(self, ruta):
+        return self._editar(self.registros.respaldar, ruta)
+
+    def seleccionar_camion(self, ids, sesion, incluir, *, tipo=None):
+        return self._editar(self.registros.seleccionar_camion, tuple(ids), sesion, incluir, tipo=tipo)
+
+    def ingreso_manual(self, codigo, tipo, sesion, foto=None):
+        return self._editar(self.registros.guardar_manual, codigo, tipo, sesion_id=sesion,
+                            asociar_activa=False, foto=foto)
 
     def procesar_foto(self, ruta, contexto: ContextoIntento, opciones=OpcionesReconocimiento(),
-                      *, fecha=None) -> Future[ResultadoIntento]:
-        return self._enviar(self._procesar, contexto, opciones, ruta=Path(ruta).absolute(), fecha=fecha)
+                      *, fecha=None, abrir_inspeccion=False) -> Future[ResultadoIntento]:
+        return self._enviar(self._procesar, contexto, opciones, ruta=Path(ruta).absolute(), fecha=fecha,
+                            abrir_inspeccion=abrir_inspeccion)
 
     def capturar(self, flujo: VideoStream, camara: CameraSettings, contexto: ContextoIntento,
-                 opciones=OpcionesReconocimiento()) -> Future[ResultadoIntento]:
-        return self._enviar(self._procesar, contexto, opciones, flujo=flujo, camara=camara)
+                 opciones=OpcionesReconocimiento(), *, abrir_inspeccion=False) -> Future[ResultadoIntento]:
+        return self._enviar(self._procesar, contexto, opciones, flujo=flujo, camara=camara,
+                            abrir_inspeccion=abrir_inspeccion)
 
     def _enviar(self, trabajo, *args, **kwargs):
+        return self._encolar(self._cola, trabajo, *args, **kwargs)
+
+    def _editar(self, trabajo, *args, **kwargs):
+        return self._encolar(self._ediciones, trabajo, *args, **kwargs)
+
+    def _encolar(self, cola, trabajo, *args, **kwargs):
         with self._lock:
             if self._cierre is not None:
                 raise RuntimeError("El coordinador se está cerrando.")
-            return self._cola.submit(trabajo, *args, **kwargs)
+            return cola.submit(trabajo, *args, **kwargs)
 
     def iniciar_inspeccion(self, nombre):
         return self._enviar(self.registros.iniciar_sesion, nombre)
@@ -159,10 +248,11 @@ class CoordinadorGeneral:
         return self._enviar(self.registros.completar_pendiente, lectura_id, codigo, tipo=tipo, motivo=motivo)
 
     def agregar_manual(self, intento_id, codigo, tipo):
-        return self._enviar(self.registros.guardar_manual, codigo, tipo, intento_id=intento_id)
+        return self._editar(self.registros.guardar_manual, codigo, tipo, intento_id=intento_id)
 
-    def corregir(self, lectura_id, codigo, tipo, motivo):
-        return self._enviar(self.registros.corregir, lectura_id, codigo, tipo, motivo)
+    def corregir(self, lectura_id, codigo, tipo, motivo, *, incluir_en_camion=False):
+        return self._editar(self.registros.corregir, lectura_id, codigo, tipo, motivo,
+                            incluir_en_camion=incluir_en_camion)
 
     def registrar_referencia(self, referencia: ReferenciaVerificada):
         return self._enviar(self.registros.registrar_referencia, referencia)
@@ -186,6 +276,7 @@ class CoordinadorGeneral:
 
     def cerrar(self):
         """Drena los trabajos aceptados y libera el detector fuera del hilo de la interfaz."""
+        self.desconectar_video()
         with self._lock:
             if self._cierre is None:
                 self._cierre = Future()
@@ -196,6 +287,8 @@ class CoordinadorGeneral:
 
     def _liberar(self):
         try:
+            if self._ediciones is not self._cola:
+                self._ediciones.shutdown(wait=True)
             self.detector.close()
             self._reconocimiento.cerrar()
             self._reconocimiento = self._ocr = None
@@ -204,10 +297,12 @@ class CoordinadorGeneral:
         else:
             self._cierre.set_result(None)
 
-    def _procesar(self, contexto, opciones, *, ruta=None, fecha=None, flujo=None, camara=None):
+    def _procesar(self, contexto, opciones, *, ruta=None, fecha=None, flujo=None, camara=None, abrir_inspeccion=False):
         inicio = perf_counter()
         captura = opciones.captura or self._captura
-        configuracion = dict(ambito=self.ambito, metodo=opciones.metodo, ajustes=asdict(opciones.ajustes),
+        integrado = opciones.metodo == RECORTES
+        metodo = "Original + recortes YOLO" if integrado else opciones.metodo
+        configuracion = dict(ambito=self.ambito, metodo=metodo, ajustes=asdict(opciones.ajustes),
                              automatica=opciones.automatica, captura=asdict(captura),
                              ocr=asdict(self._config_ocr), seguimiento=asdict(self._seguimiento),
                              identificadores=asdict(self._identificadores.config),
@@ -216,7 +311,7 @@ class CoordinadorGeneral:
             configuracion["camara"] = asdict(camara)
         traza = TrazaIntento(configuracion)
         fuente = str(ruta) if ruta is not None else "cámara"
-        intento, sesion = self.registros.iniciar_intento(contexto, fuente, traza)
+        intento, sesion = self.registros.iniciar_intento(contexto, fuente, traza, abrir_inspeccion=abrir_inspeccion)
         original = numero = informe = None
         lecturas, pendientes = [], []
         modelos = [self._ocr.modelos / Path(recurso).name for recurso in RECURSOS]
@@ -232,14 +327,12 @@ class CoordinadorGeneral:
                 original, numero = self._adquirir(intento, traza, ruta, fecha, flujo, camara)
             etapa = "reconocimiento"
             with _medir(traza, etapa):
-                informe = self._reconocimiento.procesar(original, opciones.metodo, opciones.ajustes,
-                                                        automatica=opciones.automatica, captura=captura)
-                if opciones.metodo == RECORTES and informe.error_recortes and informe.recortes is None:
-                    respaldo = self._reconocimiento.procesar(original, ORIGINAL, opciones.ajustes,
-                                                             automatica=opciones.automatica)
-                    informe = replace(informe, original=respaldo.original, error_original=respaldo.error_original,
-                                      respaldo=True, segundos_ocr=respaldo.segundos_ocr,
-                                      segundos_total=informe.segundos_total + respaldo.segundos_total)
+                if integrado:
+                    informe = self._reconocimiento.procesar_integrado(
+                        original, opciones.ajustes, automatica=opciones.automatica, captura=captura)
+                else:
+                    informe = self._reconocimiento.procesar(
+                        original, opciones.metodo, opciones.ajustes, automatica=opciones.automatica, captura=captura)
             relativa = original.relative_to(self.registros.carpeta).as_posix()
             if informe.recortes is not None:
                 recortes = tuple(replace(r, archivo=relativa) for r in informe.recortes.recortes)
@@ -331,7 +424,8 @@ class CoordinadorGeneral:
             for i, recorte in enumerate(informe.recortes.recortes):
                 if recorte.error:
                     traza.incidencias.append(Incidencia("OCR", recorte.error, i))
-                resultados.append((i, recorte.resultado))
+                if recorte.resultado is not informe.original:
+                    resultados.append((i, recorte.resultado))
         for indice, resultado in resultados:
             for giro in getattr(resultado, "orientaciones", ()):
                 if giro.error:

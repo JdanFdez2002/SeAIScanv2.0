@@ -8,6 +8,14 @@ PREFIJO = r"[A-Z]{3}[UJZ]"
 BASE = re.compile(PREFIJO + r"[0-9]{6}")
 ISO = re.compile(BASE.pattern + r"[0-9]")
 CODIGO = re.compile(r"[A-Z0-9]+(?:-[A-Z0-9]+)*")
+TAMANO_TIPO = re.compile(r"[1-5A-HKMNP][024-9C-FLMNPR-U][GBSVRHWUPKNT][0-9ABDGJMVWXY]")
+MEDIDA = re.compile(
+    r"(?:(?:MAX\.?\s*(?:GROSS|PAYLOAD)|GROSS|TARE|NET|PAYLOAD|CU\.?\s*CAP\.?)\s*:?\s*)?"
+    r"[0-9]+(?:[.,\s][0-9]+)*\s*(?:KGS?|LBS?|TONS?|M[³3]|FT[³3]|CU\.?\s*(?:M|FT))\.?"
+)
+SEPARADORES_PATENTE = re.compile(r"[\s.·•-]")
+FORMATOS_PATENTE = (re.compile(r"([A-Z]{2})([A-Z]{2})([0-9]{2})"),
+                   re.compile(r"([A-Z]{2})([0-9]{4})"))
 LETRAS = dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ", (n for n in range(10, 39) if n % 11)))
 
 
@@ -38,18 +46,31 @@ def _coincidencia(patrones, *lecturas):
     return next((p for p in patrones if any(re.fullmatch(p, texto, re.ASCII) for texto in lecturas)), None)
 
 
-def _sugerencias_iso(codigo):
-    if len(codigo) != 11:
-        return ()
-    propuesta = codigo[:4].replace("0", "O") + codigo[4:].replace("O", "0")
-    if propuesta != codigo and ISO.fullmatch(propuesta):
-        return (propuesta,)
-    return ()
-
-
 def _normalizar(texto):
     # Un carácter observado no debe convertirse en varios al cambiar de caja.
     return " ".join("".join(c.upper() if len(c.upper()) == 1 else c for c in texto).split())
+
+
+def compactar_iso(texto):
+    return re.sub(r"[\s.-]", "", _normalizar(texto))
+
+
+def normalizar_patente(texto: str) -> str:
+    """Formatea las patentes conocidas sin completar ni sustituir caracteres."""
+    compacto = SEPARADORES_PATENTE.sub("", _normalizar(texto))
+    for patron in FORMATOS_PATENTE:
+        if coincidencia := patron.fullmatch(compacto):
+            return "-".join(coincidencia.groups())
+    return texto.strip()
+
+
+def marca_contenedor(texto):
+    limpio = _normalizar(texto)
+    if TAMANO_TIPO.fullmatch(limpio.rstrip(".")):
+        return "Código de tamaño y tipo de contenedor."
+    if MEDIDA.fullmatch(limpio):
+        return "Información de peso o capacidad."
+    return ""
 
 
 def iso_inversos(texto):
@@ -67,26 +88,39 @@ def iso_inversos(texto):
 def clasificar(texto: str, contexto: str, config: ConfigIdentificadores) -> tuple[Diagnostico, ...]:
     limpio = _normalizar(texto)
     compacto = re.sub(r"[\s.-]", "", limpio)
+    compacto_patente = SEPARADORES_PATENTE.sub("", limpio)
     sello = limpio.replace(" ", "")
     contexto = contexto.casefold().strip()
+    marca = marca_contenedor(limpio)
+    if marca:
+        return (Diagnostico(limpio, Clase.ADICIONAL, Validacion.INFORMATIVO, marca),)
+    contenedores = _contenedores(limpio, compacto)
+    if contenedores:
+        return contenedores
+    if contexto == "contenedor" and re.fullmatch(r"[0-9]{1,7}", compacto):
+        return (Diagnostico(compacto, Clase.CONTENEDOR, Validacion.INCOMPLETO,
+                            "Fragmento numérico asociado a un identificador de contenedor."),)
     fabricante = _coincidencia(config.precintos, texto, limpio, sello, compacto)
-    patente = _coincidencia(config.patentes, compacto, sello)
+    patente = _coincidencia(config.patentes, compacto_patente, sello)
     opciones = []
+    posible = None
     if fabricante:
         opciones.append(Diagnostico(sello, Clase.PRECINTO, Validacion.FORMATO,
                                      f"Coincide con el patrón de fabricante {fabricante}."))
+    elif contexto == "precinto" or (not patente and contexto in ("", "desconocido")):
+        posible = _coincidencia(config.precintos_posibles, sello)
+        if posible:
+            opciones.append(Diagnostico(sello, Clase.PRECINTO, Validacion.FORMATO,
+                                         f"Posible precinto según el patrón {posible}. Requiere confirmación manual."))
     if patente:
-        opciones.append(Diagnostico(compacto, Clase.PATENTE, Validacion.FORMATO,
+        opciones.append(Diagnostico(normalizar_patente(limpio), Clase.PATENTE, Validacion.FORMATO,
                                      f"Coincide con {patente}. La identidad requiere confirmación manual."))
-    contenedores = _contenedores(limpio, compacto)
-    opciones.extend(contenedores)
-    iso_por_revisar = bool(contenedores) and not any(d.estado == Validacion.VERIFICADO for d in contenedores)
-    admite_precinto_generico = not opciones or contexto == "precinto" or iso_por_revisar
-    if not patente:
-        duda = _patente_dudosa(limpio, compacto, contexto, config)
-        if duda and (duda.sugerencias or not opciones):
+    admite_precinto_generico = not opciones or contexto == "precinto"
+    if not opciones:
+        duda = _patente_dudosa(limpio, compacto_patente, contexto, config)
+        if duda:
             opciones.append(duda)
-    if not fabricante and admite_precinto_generico:
+    if admite_precinto_generico and not (fabricante or posible):
         precinto = _precinto_generico(limpio, sello, contexto)
         if precinto:
             opciones.append(precinto)
@@ -106,10 +140,12 @@ def _contenedores(limpio, compacto):
     inversos = iso_inversos(limpio)
     if inversos:
         return inversos
-    sugerencias = _sugerencias_iso(compacto)
-    if sugerencias:
+    if re.fullmatch(r"[A-Z0]{3}[UJZ][0-9O]{7}", compacto):
         return (Diagnostico(compacto, Clase.CONTENEDOR, Validacion.REVISION,
-                            "Posible confusión entre O y 0 en una posición ISO.", sugerencias),)
+                            "Posible confusión entre O y 0 en una posición ISO."),)
+    if BASE.fullmatch(compacto):
+        return (Diagnostico(compacto, Clase.CONTENEDOR, Validacion.INCOMPLETO,
+                            "Prefijo y serie observados. Falta el dígito verificador."),)
     if re.fullmatch(PREFIJO + r"[0-9]{0,6}", compacto):
         return (Diagnostico(compacto, Clase.CONTENEDOR, Validacion.INCOMPLETO,
                             "Faltan caracteres para validar la lectura ISO 6346."),)
@@ -123,22 +159,25 @@ def _contenedores(limpio, compacto):
 
 
 def _patente_dudosa(limpio, compacto, contexto, config):
-    alternativas = []
+    ambigua = False
     if contexto == "patente" or (len(compacto) == 6 and any(c.isdigit() for c in compacto)):
         for i, c in enumerate(compacto):
             if c in "O0":
                 otro = compacto[:i] + ("O" if c == "0" else "0") + compacto[i+1:]
                 if _coincidencia(config.patentes, otro):
-                    alternativas.append(otro)
-    if alternativas or contexto == "patente":
+                    ambigua = True
+                    break
+    if ambigua:
+        return Diagnostico(limpio, Clase.PATENTE, Validacion.REVISION, "Posible confusión entre O y 0 en la patente.")
+    if contexto == "patente":
         return Diagnostico(limpio, Clase.PATENTE, Validacion.REVISION,
-                           "Lectura sin coincidencia con los patrones de patente.", tuple(alternativas))
+                           "Lectura sin coincidencia con los patrones de patente.")
 
 
 def _precinto_generico(limpio, sello, contexto):
     sin_espacios = " " not in limpio
     prefijo_y_serie = re.fullmatch(r"[A-Z]+(?:-[A-Z]+)*-? [0-9]+(?: [0-9]+)*", limpio)
-    tiene_digitos = any(c.isdigit() for c in sello)
+    tiene_digitos = len(sello) > 1 and any(c.isdigit() for c in sello)
     if CODIGO.fullmatch(sello) and ((sin_espacios and (tiene_digitos or contexto == "precinto"))
                                   or prefijo_y_serie):
         motivo = ("El detector sugiere un precinto." if contexto == "precinto" else "Posible código de precinto.")

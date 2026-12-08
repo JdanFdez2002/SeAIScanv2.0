@@ -8,10 +8,11 @@ from PySide6.QtCore import QEvent, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSlider, QSpinBox,
+    QLabel, QLineEdit, QMainWindow, QPushButton, QSlider, QSpinBox,
     QVBoxLayout, QWidget,
 )
 
+from Interfaz.componentes import mensaje, texto_estado
 from Camara.isapi import IsapiController
 from Camara.rtsp import CameraVideoError, VideoStream
 from Compartido.camara import CHANNELS, DecoderPreference, VideoFrame
@@ -19,10 +20,10 @@ from Configuracion.camara import CameraSettings, load_camera_settings, save_came
 
 
 MOTIONS = (
-    (Qt.Key.Key_W, "↑ W", "direction", (0, 1, 0, 0), 0, 1, 1),
-    (Qt.Key.Key_A, "← A", "direction", (-1, 0, 0, 0), 1, 0, 1),
-    (Qt.Key.Key_D, "→ D", "direction", (1, 0, 0, 0), 1, 2, 1),
-    (Qt.Key.Key_S, "↓ S", "direction", (0, -1, 0, 0), 2, 1, 1),
+    (Qt.Key.Key_W, "Arriba (W)", "direction", (0, 1, 0, 0), 0, 1, 1),
+    (Qt.Key.Key_A, "Izquierda (A)", "direction", (-1, 0, 0, 0), 1, 0, 1),
+    (Qt.Key.Key_D, "Derecha (D)", "direction", (1, 0, 0, 0), 1, 2, 1),
+    (Qt.Key.Key_S, "Abajo (S)", "direction", (0, -1, 0, 0), 2, 1, 1),
     (Qt.Key.Key_K, "Zoom − K", "zoom", (0, 0, -1, 0), 3, 0, 1),
     (Qt.Key.Key_I, "Zoom + I", "zoom", (0, 0, 1, 0), 3, 2, 1),
     (Qt.Key.Key_J, "Enfoque cerca J", "focus", (0, 0, 0, -1), 4, 0, 3),
@@ -72,7 +73,7 @@ class CameraWindow(QMainWindow):
         self._motion_buttons: dict[int, QPushButton] = {}
         self._motion_groups = {key: group for key, _, group, *_ in MOTIONS}
 
-        self.setWindowTitle("SeAIScan · Cámara")
+        self.setWindowTitle("SeAIScan, Cámara")
         self.resize(1100, 680)
         try:
             settings = load_camera_settings()
@@ -161,7 +162,7 @@ class CameraWindow(QMainWindow):
             button.released.connect(lambda key=key: self._release_mouse(key))
             controls.addWidget(button, row, column, 1, span)
             self._motion_buttons[key] = button
-        self._stop = QPushButton("Parar · Esc")
+        self._stop = QPushButton("Parar, Esc")
         self._stop.setEnabled(False)
         self._stop.pressed.connect(self._stop_motion)
         controls.addWidget(self._stop, 1, 1)
@@ -184,10 +185,8 @@ class CameraWindow(QMainWindow):
         sidebar.addWidget(capture_label)
         capture_row = QHBoxLayout()
         capture_row.addWidget(self._capture_channel, 1)
-        self._folder_button = QPushButton("⚙")
+        self._folder_button = QPushButton("Elegir carpeta")
         self._folder_button.setAccessibleName("Elegir carpeta de fotos")
-        side = self._capture_channel.sizeHint().height()
-        self._folder_button.setFixedSize(side, side)
         self._folder_button.clicked.connect(self._choose_photo_directory)
         capture_row.addWidget(self._folder_button)
         sidebar.addLayout(capture_row)
@@ -204,9 +203,9 @@ class CameraWindow(QMainWindow):
         sidebar.addWidget(self._capture)
         sidebar.addStretch()
 
-        self._video_status = QLabel("Video · Desconectado")
-        self._stats = QLabel("Resolución —   |   FPS —   |   Decodificador —")
-        self._ptz_status = QLabel("ISAPI · Desconectado")
+        self._video_status = QLabel("Video, Desconectado")
+        self._stats = QLabel("Sin datos de vídeo")
+        self._ptz_status = QLabel("ISAPI, Desconectado")
         self._notice = QLabel()
         self._notice.setTextFormat(Qt.TextFormat.PlainText)
         self._notice.setWordWrap(True)
@@ -410,13 +409,13 @@ class CameraWindow(QMainWindow):
         if self._video is None:
             return
         video = self._video.snapshot()
-        self._video_status.setText(f"Video {video.channel} · {video.status}")
+        self._video_status.setText(f"Video {video.channel}, {texto_estado(video.status)}")
         self._preview.show_frame(video.frame)
         self._show_stats(video.frame, video.fps, video.device)
         self._capture.setEnabled(self._photo is None)
 
         ptz = self._ptz.snapshot()
-        self._ptz_status.setText(f"ISAPI · {ptz.status}")
+        self._ptz_status.setText(f"ISAPI, {texto_estado(ptz.status)}")
         if ptz.stop_unconfirmed:
             self._clear_inputs()
         for key, button in self._motion_buttons.items():
@@ -429,7 +428,7 @@ class CameraWindow(QMainWindow):
             width, height = frame.resolution
             resolution = f"{width} × {height}"
         rate = f"{fps:.1f}" if fps is not None else "—"
-        self._stats.setText(f"Resolución {resolution}   |   FPS {rate}   |   Decodificador {device or '—'}")
+        self._stats.setText(f"Resolución {resolution}, FPS {rate}, Decodificador {texto_estado(device or 'sin dato')}")
 
     def _disconnect(self) -> None:
         if self._disconnecting:
@@ -446,8 +445,8 @@ class CameraWindow(QMainWindow):
             button.setEnabled(False)
         self._preview.show_frame(None)
         self._show_stats(None, None, None)
-        self._video_status.setText("Video · Desconectando…")
-        self._ptz_status.setText("ISAPI · Deteniendo controles…")
+        self._video_status.setText("Video, Desconectando…")
+        self._ptz_status.setText("ISAPI, Deteniendo controles…")
 
     def _finish_disconnect(self) -> None:
         self._video.close()
@@ -457,15 +456,15 @@ class CameraWindow(QMainWindow):
         self._disconnecting = False
         if self._closing_window:
             if stop.stop_unconfirmed:
-                QMessageBox.warning(self, "Control PTZ", stop.status)
+                mensaje(self, "Control PTZ", texto_estado(stop.status))
             self.close()
             return
         self._set_connection_fields(True)
         self._channel.setEnabled(True)
         self._connect.setEnabled(True)
         self._connect.setText("Conectar")
-        self._video_status.setText("Video · Desconectado")
-        self._ptz_status.setText(f"ISAPI · {stop.status if stop.stop_unconfirmed else 'Desconectado'}")
+        self._video_status.setText("Video, Desconectado")
+        self._ptz_status.setText(f"ISAPI, {texto_estado(stop.status if stop.stop_unconfirmed else 'Desconectado')}")
         self._password.setFocus()
 
     def closeEvent(self, event) -> None:

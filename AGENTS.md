@@ -17,6 +17,12 @@
 - Mantén una sola autoridad de movimiento físico PTZ por sesión de operación.
 - Garantiza el funcionamiento offline en producción, incluido el acceso por red local a las cámaras RTSP.
 
+## Presentación de las interfaces
+
+- Las interfaces actuales y futuras de SeaAIScan, incluido Laboratorio, deben prescindir de emojis, iconos gráficos y símbolos decorativos, incluidos los separadores de punto medio. Usa texto descriptivo en botones, títulos, pestañas, menús y controles.
+- Conserva los indicadores funcionales nativos, como las casillas y las flechas de los desplegables. Distingue acciones y estados con color, contraste y tipografía, y preserva íntegro el texto original del OCR.
+- El candado de las lecturas protegidas es una excepción funcional autorizada. Identifica un registro protegido contra la eliminación individual y muestra el texto «Protegida: Dentro de una inspección» al pasar el ratón.
+
 ## Operación automática y asistencia manual
 
 - Usa el flujo automático por defecto y ofrece una acción manual directa cuando la detección o el reconocimiento no resuelvan el caso.

@@ -2,17 +2,17 @@ import sys
 from dataclasses import replace
 from time import monotonic
 
-from PySide6.QtCore import QEvent, QRectF, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSpinBox,
+    QLabel, QLineEdit, QMainWindow, QPushButton, QScrollArea, QSpinBox,
     QVBoxLayout, QWidget,
 )
 
+from Interfaz.componentes import mensaje, texto_estado
 from Camara.isapi import IsapiController
 from Camara.rtsp import VideoStream
-from Compartido.camara import CHANNELS, VideoFrame
+from Compartido.camara import CHANNELS
 from Compartido.seguimiento import RESULT_MAX_AGE_SECONDS, Detection, DetectionResult
 from Configuracion.camara import CameraSettings, load_camera_settings, save_camera_settings
 from Configuracion.seguimiento import (
@@ -23,100 +23,13 @@ from Seguimiento.detector import Detector
 from Seguimiento.motor import Tracker
 
 
-MOTIONS = {
-    Qt.Key.Key_W: ("↑ W", "direction", (0, 1, 0, 0), 0, 1, 1),
-    Qt.Key.Key_A: ("← A", "direction", (-1, 0, 0, 0), 1, 0, 1),
-    Qt.Key.Key_D: ("→ D", "direction", (1, 0, 0, 0), 1, 2, 1),
-    Qt.Key.Key_S: ("↓ S", "direction", (0, -1, 0, 0), 2, 1, 1),
-    Qt.Key.Key_K: ("Zoom − K", "zoom", (0, 0, -1, 0), 3, 0, 1),
-    Qt.Key.Key_I: ("Zoom + I", "zoom", (0, 0, 1, 0), 3, 2, 1),
-    Qt.Key.Key_J: ("Enfoque cerca J", "focus", (0, 0, 0, -1), 4, 0, 3),
-    Qt.Key.Key_L: ("Enfoque lejos L", "focus", (0, 0, 0, 1), 5, 0, 3),
-}
-
-
-class VideoPreview(QWidget):
-    selected = Signal(object, object)
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setMinimumSize(320, 180)
-        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self._view: tuple[VideoFrame | None, DetectionResult | None, Detection | None,
-                          DetectionResult | None] = (None, None, None, None)
-        self._drawn_result = None
-        self._drawn_rect = QRectF()
-
-    def show_frame(self, frame: VideoFrame | None, result: DetectionResult | None = None,
-                   target: Detection | None = None, target_result: DetectionResult | None = None) -> None:
-        if result is None:
-            self._drawn_result = None
-        view = frame, result, target, target_result
-        if view != self._view:
-            self._view = view
-            self.update()
-
-    def paintEvent(self, _event) -> None:
-        frame, result, target, target_result = self._view
-        self._drawn_result = None
-        with QPainter(self) as painter:
-            painter.fillRect(self.rect(), QColor("#17191b"))
-            if frame is None:
-                return
-            width, height = frame.resolution
-            scale = min(self.width() / width, self.height() / height)
-            left, top = (self.width() - width * scale) / 2, (self.height() - height * scale) / 2
-            rect = QRectF(left, top, width * scale, height * scale)
-            image = QImage(frame.pixels.data.cast("B"), width, height, frame.pixels.strides[0],
-                           QImage.Format.Format_BGR888)
-            painter.drawImage(rect, image)
-            if result is not None and monotonic() >= result.deadline:
-                result = None
-            self._drawn_result, self._drawn_rect = result, rect
-            boxes = [(box, False) for box in result.boxes] if result is not None else []
-            current_target = target if result is not None and result is target_result else None
-            if target is not None and current_target is None:
-                boxes.append((target, True))
-
-            painter.save()
-            painter.setClipRect(rect)
-            for box, retained in boxes:
-                color = QColor("#f0b45e" if retained else "#ffd166" if box == current_target else "#35deaa")
-                box_rect = QRectF(left + box.x1 * scale, top + box.y1 * scale,
-                                  (box.x2 - box.x1) * scale, (box.y2 - box.y1) * scale)
-                style = Qt.PenStyle.DashLine if retained else Qt.PenStyle.SolidLine
-                painter.setPen(QPen(color, 2, style))
-                painter.drawRect(box_rect)
-                label = f"Última posición · {box.label}" if retained else f"{box.label} {box.confidence:.0%}"
-                metrics = painter.fontMetrics()
-                label_width, label_height = metrics.horizontalAdvance(label) + 8, metrics.height() + 4
-                label_left = max(rect.left(), min(box_rect.left(), rect.right() - label_width))
-                label_top = max(rect.top(), min(box_rect.top() - label_height, rect.bottom() - label_height))
-                background = QRectF(label_left, label_top, label_width, label_height)
-                painter.fillRect(background, color)
-                painter.setPen(QColor("#11231e"))
-                painter.drawText(background, Qt.AlignmentFlag.AlignCenter, label)
-            painter.restore()
-
-    def mousePressEvent(self, event) -> None:
-        result, rect = self._drawn_result, self._drawn_rect
-        if (event.button() == Qt.MouseButton.LeftButton and result is not None
-                and rect.contains(event.position()) and monotonic() < result.deadline):
-            height, width = result.shape
-            x = (event.position().x() - rect.left()) * width / rect.width()
-            y = (event.position().y() - rect.top()) * height / rect.height()
-            candidates = (box for box in result.boxes if box.contains(x, y))
-            box = min(candidates, key=lambda item: ((item.x2 - item.x1) * (item.y2 - item.y1),
-                                                   -item.confidence), default=None)
-            if box is not None:
-                self.selected.emit(result, box)
-        super().mousePressEvent(event)
+from Seguimiento.vista import MOTIONS, VideoPreview
 
 
 class TrackingWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("SeAIScan · Seguimiento")
+        self.setWindowTitle("SeAIScan, Seguimiento")
         self.resize(1180, 730)
         self._video: VideoStream | None = None
         self._ptz: IsapiController | None = None
@@ -170,7 +83,7 @@ class TrackingWindow(QMainWindow):
         self.setCentralWidget(root)
         layout = QVBoxLayout(root)
         connection = QHBoxLayout()
-        self._camera_label = QLabel(f"{camera.username} · {camera.host}")
+        self._camera_label = QLabel(f"{camera.username}, {camera.host}")
         self._password = QLineEdit(placeholderText="Contraseña de la cámara")
         self._password.setEchoMode(QLineEdit.EchoMode.Password)
         self._password.returnPressed.connect(self._toggle_connection)
@@ -200,9 +113,9 @@ class TrackingWindow(QMainWindow):
         content.addWidget(scroll)
         layout.addLayout(content, 1)
 
-        self._video_status = QLabel("Video · Desconectado")
-        self._ptz_status = QLabel("ISAPI · Desconectado")
-        self._inference = QLabel("Inferencia — FPS · — ms")
+        self._video_status = QLabel("Video, Desconectado")
+        self._ptz_status = QLabel("ISAPI, Desconectado")
+        self._inference = QLabel("Inferencia — FPS, — ms")
         self._inference.setWordWrap(True)
         self._notice = QLabel(wordWrap=True)
         layout.addWidget(self._video_status)
@@ -329,7 +242,7 @@ class TrackingWindow(QMainWindow):
             self._notice.setText(str(error))
             return
         self._notice.clear()
-        self._camera_label.setText(f"{settings.username} · {settings.host}")
+        self._camera_label.setText(f"{settings.username}, {settings.host}")
         self._video = VideoStream(credentials, channel=self._channel.currentData(), decoder=settings.decoder)
         self._ptz = IsapiController(credentials)
         self._tracker = Tracker(self._ptz, self._tracking_settings())
@@ -458,12 +371,12 @@ class TrackingWindow(QMainWindow):
         ptz = self._ptz.snapshot() if self._ptz is not None else None
         self._available = ptz.available if ptz is not None and not ptz.stop_unconfirmed else frozenset()
         if ptz is not None:
-            self._ptz_status.setText(f"ISAPI · {ptz.status}")
+            self._ptz_status.setText(f"ISAPI, {texto_estado(ptz.status)}")
         if video is not None:
-            stats = f" · {frame.resolution[0]} × {frame.resolution[1]}" if frame is not None else ""
+            stats = f", {frame.resolution[0]} × {frame.resolution[1]}" if frame is not None else ""
             fps = "—" if video.fps is None else f"{video.fps:.1f}"
             device = video.device or "—"
-            self._video_status.setText(f"Video · {video.status}{stats} · Captura {fps} FPS · {device}")
+            self._video_status.setText(f"Video, {texto_estado(video.status)}{stats}, Captura {fps} FPS, {texto_estado(device)}")
 
         detector = self._detector.snapshot()
         if not detector.enabled and self._detection.isChecked():
@@ -484,24 +397,24 @@ class TrackingWindow(QMainWindow):
         self._preview.show_frame(frame, result if valid else None,
                                  tracking.target if target_visible else None,
                                  target_result if target_visible else None)
-        self._tracking_status.setText(tracking.status if tracking else "Desactivado")
-        self._show_inference(detector.status, detector.device, result, valid)
+        self._tracking_status.setText(texto_estado(tracking.status) if tracking else "Desactivado")
+        self._show_inference(texto_estado(detector.status), texto_estado(detector.device), result, valid)
         self._refresh_controls()
 
     def _show_inference(self, status, device, result, valid) -> None:
-        timing = "Inferencia — FPS · — ms"
+        timing = "Inferencia — FPS, — ms"
         if result is not None:
-            timing = (f"Inferencia {result.fps:.1f} FPS · {result.inference_ms:.0f} ms por inferencia"
-                      f" · Latencia {result.latency_ms:.0f} ms")
+            timing = (f"Inferencia {result.fps:.1f} FPS, {result.inference_ms:.0f} ms por inferencia"
+                      f", Latencia {result.latency_ms:.0f} ms")
             if result.regional:
-                status += " · Región ampliada"
+                status += ", Región ampliada"
             if not valid:
-                status += " · Resultado vencido"
+                status += ", Resultado vencido"
             elif not result.boxes:
-                status += (" · Sin candidatos" if result.best_confidence is None else
-                           f" · Mejor candidato {result.best_confidence:.1%} · Umbral {result.threshold:.0%}")
-        hardware = f" · {device}" if device else ""
-        self._inference.setText(f"Detección · {status}{hardware} · {timing}")
+                status += (", Sin candidatos" if result.best_confidence is None else
+                           f", Mejor candidato {result.best_confidence:.1%}, Umbral {result.threshold:.0%}")
+        hardware = f", {device}" if device else ""
+        self._inference.setText(f"Detección, {status}{hardware}, {timing}")
 
     def _disconnect(self) -> None:
         self._disconnecting = True
@@ -516,8 +429,8 @@ class TrackingWindow(QMainWindow):
         self._preview.show_frame(None)
         self._connect.setEnabled(False)
         self._channel.setEnabled(False)
-        self._video_status.setText("Video · Desconectando…")
-        self._ptz_status.setText("ISAPI · Deteniendo controles…")
+        self._video_status.setText("Video, Desconectando…")
+        self._ptz_status.setText("ISAPI, Deteniendo controles…")
 
     def _finish_disconnect(self) -> None:
         if ((self._video is not None and self._video.is_alive()) or
@@ -527,12 +440,12 @@ class TrackingWindow(QMainWindow):
         ptz = self._ptz.snapshot() if self._ptz is not None else None
         self._video = self._ptz = self._tracker = None
         self._disconnecting = False
-        self._video_status.setText("Video · Desconectado")
-        self._ptz_status.setText(f"ISAPI · {ptz.status if ptz and ptz.stop_unconfirmed else 'Desconectado'}")
+        self._video_status.setText("Video, Desconectado")
+        self._ptz_status.setText(f"ISAPI, {texto_estado(ptz.status if ptz and ptz.stop_unconfirmed else 'Desconectado')}")
         if self._closing:
             self._refresh_timer.stop()
             if ptz and ptz.stop_unconfirmed:
-                QMessageBox.warning(self, "Control PTZ", ptz.status)
+                mensaje(self, "Control PTZ", texto_estado(ptz.status))
             self._ready_to_close = True
             self.close()
         else:

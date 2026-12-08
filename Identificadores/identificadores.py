@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from Interfaz.componentes import confirmar, mensaje
 from Configuracion.identificadores import guardar
 from Identificadores import Clase, ConfigIdentificadores, MotorIdentificadores, cargar_ocr, exportar_json, revisar
 
@@ -49,7 +50,7 @@ class Ventana(QMainWindow):
         self.candidatos = []
         self.revisiones_pendientes = False
         self.trabajo = None
-        self.setWindowTitle("SeAIScan · Identificadores")
+        self.setWindowTitle("SeAIScan, Identificadores")
         self.resize(1100, 760)
         central = QWidget()
         self.setCentralWidget(central)
@@ -89,7 +90,7 @@ class Ventana(QMainWindow):
     def descartar_revisiones(self):
         if not self.revisiones_pendientes:
             return True
-        return QMessageBox.question(self, "Revisiones sin exportar", "¿Descartar las revisiones sin exportar?",
+        return confirmar(self, "Revisiones sin exportar", "¿Descartar las revisiones sin exportar?",
                                     defaultButton=QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
 
     def analizar(self):
@@ -113,7 +114,7 @@ class Ventana(QMainWindow):
 
     def error_importacion(self, mensaje):
         self.statusBar().showMessage("Importación interrumpida.")
-        QMessageBox.warning(self, "Abrir resultados OCR", mensaje)
+        mensaje(self, "Abrir resultados OCR", mensaje)
 
     def fin_importacion(self):
         self.centralWidget().setEnabled(True)
@@ -152,13 +153,13 @@ class Ventana(QMainWindow):
             self.detalle.clear()
             return
         c = self.candidatos[i]
-        lineas = [f"{c.texto_normalizado} · {c.clase} · {c.validacion}", c.motivo]
+        lineas = [f"{c.texto_normalizado}, {c.clase}, {c.validacion}", c.motivo]
         if c.sugerencias:
-            lineas.append("Sugerencias para revisión · " + ", ".join(c.sugerencias))
+            lineas.append("Sugerencias para revisión, " + ", ".join(c.sugerencias))
         if c.revision:
-            lineas.append(f"Confirmación manual · {c.revision.texto} · {c.revision.clase} · {c.revision.motivo}")
+            lineas.append(f"Confirmación manual, {c.revision.texto}, {c.revision.clase}, {c.revision.motivo}")
         for n, e in enumerate(c.evidencias, 1):
-            lineas.extend(("", f"Evidencia {n} · {e.texto_original} · {e.reconstruccion or 'Lectura individual'}"))
+            lineas.extend(("", f"Evidencia {n}, {e.texto_original}, {e.reconstruccion or 'Lectura individual'}"))
             for r in e.regiones:
                 fuente = [r.archivo, r.metodo, f"Región {r.indice_region + 1}"]
                 if r.recorte is not None:
@@ -167,7 +168,7 @@ class Ventana(QMainWindow):
                     fuente.append(f"{r.grados}°")
                 if r.deteccion:
                     fuente.append(f"YOLO {r.deteccion.label} {porcentaje(r.deteccion.confidence)}")
-                lineas.append(" · ".join(filter(None, fuente)))
+                lineas.append(", ".join(filter(None, fuente)))
                 lineas.append(f"{r.texto}   {porcentaje(r.confianza)}   {r.puntos or ''}")
         self.detalle.setPlainText("\n".join(lineas))
 
@@ -194,7 +195,7 @@ class Ventana(QMainWindow):
             try:
                 self.candidatos[i] = revisar(c, texto.text(), Clase(clase.currentText()), motivo.text())
             except ValueError as exc:
-                QMessageBox.warning(self, "Revisión manual", str(exc))
+                mensaje(self, "Revisión manual", str(exc))
                 continue
             self.revisiones_pendientes = True
             self.actualizar_fila(i)
@@ -207,17 +208,19 @@ class Ventana(QMainWindow):
         form = QFormLayout(dialogo)
         form.addRow(QLabel("Introduzca una expresión regular por línea. Se aplicarán al próximo análisis."))
         precintos = QPlainTextEdit("\n".join(self.motor.config.precintos))
+        posibles = QPlainTextEdit("\n".join(self.motor.config.precintos_posibles))
         patentes = QPlainTextEdit("\n".join(self.motor.config.patentes))
         form.addRow("Precintos por fabricante", precintos)
+        form.addRow("Posibles precintos", posibles)
         form.addRow("Patentes", patentes)
         botones_dialogo(dialogo, form)
         while dialogo.exec():
             try:
                 config = ConfigIdentificadores(*(tuple(p.strip() for p in campo.toPlainText().splitlines() if p.strip())
-                                                  for campo in (precintos, patentes)))
+                                                  for campo in (precintos, patentes, posibles)))
                 guardar(config)
             except (ValueError, OSError) as exc:
-                QMessageBox.warning(self, "Patrones de reconocimiento", str(exc))
+                mensaje(self, "Patrones de reconocimiento", str(exc))
                 continue
             self.motor = MotorIdentificadores(config)
             self.statusBar().showMessage("Patrones guardados para el próximo análisis.")
@@ -229,7 +232,7 @@ class Ventana(QMainWindow):
             try:
                 exportar_json(Path(ruta), self.candidatos)
             except OSError as exc:
-                QMessageBox.warning(self, "Exportar resultados", str(exc))
+                mensaje(self, "Exportar resultados", str(exc))
                 return
             self.revisiones_pendientes = False
             self.statusBar().showMessage(f"Resultados guardados en {ruta}")
@@ -249,7 +252,7 @@ def main():
     try:
         motor = MotorIdentificadores()
     except (ValueError, TypeError, OSError) as exc:
-        QMessageBox.critical(None, "Configuración de Identificadores", str(exc))
+        mensaje(None, "Configuración de Identificadores", str(exc))
         return 1
     ventana = Ventana(motor)
     ventana.show()

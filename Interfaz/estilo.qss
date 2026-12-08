@@ -1,0 +1,50 @@
+QWidget { font-family: "Segoe UI", sans-serif; font-size: 14px; }
+QMainWindow, QDialog, QTabWidget::pane { background: $fondo; border: none; }
+QFrame[tarjeta="true"], QWidget#panelOperacion { background: $panel; border: 1px solid $borde; border-radius: 12px; }
+QLabel { color: $texto; background: transparent; border: none; }
+QLabel[rol="titulo"] { font-size: 19px; font-weight: 650; }
+QLabel[rol="subtitulo"], QLabel[rol="cabecera"] { font-size: 15px; font-weight: 650; }
+QLabel[rol="codigo"] { font-size: 18px; font-weight: 650; }
+QLabel[rol="detalle"] { color: $suave; font-size: 13px; }
+QTabBar::tab { background: $fondo; color: $suave; padding: 10px 16px; border-bottom: 3px solid transparent; }
+QTabBar::tab:selected { color: $texto; border-bottom-color: $marca; font-weight: 600; }
+QTabBar::tab:hover { background: $hover; }
+QPushButton, QToolButton { background: $control; color: $texto; border: 1px solid $borde;
+    border-radius: 7px; padding: 0 12px; min-height: 36px; font-weight: 550; }
+QPushButton:hover, QToolButton:hover { background: $hover; border-color: $marca; }
+QPushButton:pressed, QToolButton:pressed { background: $presionado; }
+QPushButton#primario, QPushButton#avance { background: $acento; color: $texto_acento; border-color: $acento; font-weight: 650; min-height: 40px; }
+QPushButton#primario:hover, QPushButton#avance:hover { background: $acento_hover; border-color: $foco; }
+QPushButton#primario:pressed, QPushButton#avance:pressed { background: $acento_presionado; }
+QPushButton#parada { color: $alerta; background: $riesgo; border-color: $alerta; min-height: 40px; }
+QPushButton#parada:hover { background: $riesgo_hover; color: $texto_riesgo; }
+QPushButton#parada:pressed { background: $riesgo_presionado; color: $texto_riesgo; }
+QPushButton[destructivo="true"] { color: $alerta; background: $riesgo; border-color: $alerta; font-weight: 650; }
+QPushButton[destructivo="true"]:hover { background: $riesgo_hover; color: $texto_riesgo; }
+QPushButton[destructivo="true"]:pressed { background: $riesgo_presionado; color: $texto_riesgo; }
+QPushButton:focus, QToolButton:focus, QPushButton#primario:focus, QPushButton#avance:focus, QPushButton#parada:focus { border: 2px solid $foco; }
+QPushButton:disabled, QToolButton:disabled, QPushButton#primario:disabled, QPushButton#avance:disabled, QPushButton#parada:disabled { background: $panel; color: $apagado; border: 1px solid $borde; }
+QPushButton[destructivo="true"]:disabled { background: $panel; color: $apagado; border-color: $borde; }
+QPushButton[cabecera="true"] { text-align: left; background: $panel; font-size: 15px; padding: 3px 12px; }
+QPushButton[cabecera="true"]:checked { border-color: $marca; }
+QPushButton[cabecera="true"]:hover { background: $hover; }
+QPushButton[cabecera="true"]:pressed { background: $presionado; }
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QDateTimeEdit, QPlainTextEdit { selection-color: $texto_seleccion; selection-background-color: $seleccion; background: $entrada; color: $texto; border: 1px solid $borde; border-radius: 6px; min-height: 36px; padding: 0 7px; }
+QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus, QPlainTextEdit:focus { border-color: $foco; }
+QCheckBox { spacing: 7px; min-height: 32px; }
+QCheckBox::indicator { width: 18px; height: 18px; }
+QAbstractItemView { background: $entrada; alternate-background-color: $alterno; border: 1px solid $borde; border-radius: 8px; selection-color: $texto_seleccion; selection-background-color: $seleccion; gridline-color: $borde; }
+QAbstractItemView::item:selected, QMenu::item:selected { background: $seleccion; color: $texto_seleccion; }
+QMenu, QComboBox QAbstractItemView { background: $panel; color: $texto; border: 1px solid $borde; }
+QMenu::item:disabled, QLabel:disabled { color: $apagado; }
+QLineEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled, QPlainTextEdit:disabled { background: $alterno; color: $apagado; }
+QListWidget::item { padding: 10px 8px; border-bottom: 1px solid $borde; }
+QListWidget::item:hover:!selected { background: $hover; }
+QFrame[estado="Sugerido"] { border-left: 4px solid $marca; }
+QHeaderView::section { background: $panel; color: $suave; border: none; padding: 8px; font-weight: 600; }
+QScrollArea { border: none; background: transparent; }
+QSplitter::handle { background: $borde; }
+QSplitter::handle:hover { background: $marca; }
+QScrollBar:vertical { background: $fondo; width: 10px; }
+QScrollBar::handle:vertical { background: $apagado; min-height: 28px; border-radius: 4px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }

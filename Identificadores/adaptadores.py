@@ -40,17 +40,26 @@ def _lectura(datos, *, archivo, metodo, grados, recorte, limites, detecciones, c
         if not texto.strip():
             continue
         objeto = None
+        permite_union = not detecciones
         if puntos and detecciones:
-            # El margen de un recorte puede contener otro objeto. Exigir asignación inequívoca.
             xs, ys = zip(*puntos)
             centro = sum(xs) / len(xs), sum(ys) / len(ys)
             objetos = [i for i, d in detecciones.items() if d.contains(*centro)]
             if len(objetos) == 1 and recorte in (None, objetos[0]):
                 objeto = objetos[0]
+            x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+            solapes = {i for i, d in detecciones.items()
+                       if x1 < d.x2 and d.x1 < x2 and y1 < d.y2 and d.y1 < y2}
+            # La foto completa puede mostrar objetos que quedaron fuera del detector.
+            # En un recorte, el margen sin asignar no da contexto para unir fragmentos.
+            if objeto is not None:
+                permite_union = solapes == {objeto}
+            elif recorte is None:
+                permite_union = not solapes
         deteccion = detecciones.get(recorte if recorte is not None else objeto)
         contexto = detecciones[objeto].label if objeto is not None else clase_yolo
         yield Origen(archivo, metodo, indice, texto, confianza, puntos, grados, recorte, limites,
-                     deteccion, objeto, contexto, not detecciones or objeto is not None, marco)
+                     deteccion, objeto, contexto, permite_union, marco)
 
 
 def adaptar_ocr(resultado: ResultadoOCR | ProcesamientoFoto | dict, *, archivo: str = "",

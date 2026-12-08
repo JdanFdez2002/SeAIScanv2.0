@@ -5,13 +5,14 @@ from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
     QListView, QListWidget, QListWidgetItem, QMainWindow, QPushButton, QSpinBox,
     QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from Interfaz.componentes import texto_estado
 from Camara.rtsp import VideoStream
 from Captura.motor import (
     CaptureEngine, capture_photo, load_photo, save_all_prepared, save_original, save_prepared,
@@ -72,7 +73,7 @@ class ImageView(QWidget):
                 bounds = QRectF(rect.left() + box.x1 * scale, rect.top() + box.y1 * scale,
                                 (box.x2 - box.x1) * scale, (box.y2 - box.y1) * scale)
                 painter.drawRect(bounds)
-                caption = f"{index + 1} · {box.label} {box.confidence:.0%}"
+                caption = f"{index + 1}, {box.label} {box.confidence:.0%}"
                 metrics = painter.fontMetrics()
                 label_width, label_height = metrics.horizontalAdvance(caption) + 8, metrics.height() + 4
                 left = max(rect.left(), min(bounds.left(), rect.right() - label_width))
@@ -96,7 +97,7 @@ class ImageView(QWidget):
 class CaptureWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("SeAIScan · Captura")
+        self.setWindowTitle("SeAIScan, Captura")
         self.resize(1140, 720)
         self._settings = self._load(load_capture_settings, CaptureSettings)
         self._camera = self._load(load_camera_settings, CameraSettings)
@@ -122,7 +123,7 @@ class CaptureWindow(QMainWindow):
         try:
             return load()
         except (OSError, ValueError) as error:
-            self.statusBar().showMessage(f"Configuración inválida · {error}")
+            self.statusBar().showMessage(f"Configuración inválida, {error}")
             return default()
 
     def _build(self) -> None:
@@ -142,7 +143,7 @@ class CaptureWindow(QMainWindow):
         self._capture.clicked.connect(self._capture_from_camera)
         self._open = QPushButton("Abrir foto…")
         self._open.clicked.connect(self._open_photo)
-        self._host = QLabel(f"Cámara · {self._camera.host}")
+        self._host = QLabel(f"Cámara, {self._camera.host}")
         self._video_status = QLabel("Cámara desconectada")
 
         source = QHBoxLayout()
@@ -203,7 +204,6 @@ class CaptureWindow(QMainWindow):
         self._gallery.setMovement(QListView.Movement.Static)
         self._gallery.setFlow(QListView.Flow.LeftToRight)
         self._gallery.setWrapping(False)
-        self._gallery.setIconSize(QSize(108, 64))
         self._gallery.setGridSize(QSize(144, 88))
         self._gallery.setFixedHeight(112)
         self._gallery.hide()
@@ -248,10 +248,10 @@ class CaptureWindow(QMainWindow):
             connection = settings.connection(self._password.text())
             self._stream = VideoStream(connection, settings.channel, settings.decoder)
         except (OSError, ValueError) as error:
-            self.statusBar().showMessage(f"Cámara · {error}")
+            self.statusBar().showMessage(f"Cámara, {error}")
             return
         self._camera = settings
-        self._host.setText(f"Cámara · {settings.host}")
+        self._host.setText(f"Cámara, {settings.host}")
         with QSignalBlocker(self._channel):
             self._channel.setCurrentIndex(self._channel.findData(settings.capture_channel))
         self._password.clear()
@@ -266,10 +266,10 @@ class CaptureWindow(QMainWindow):
         except (OSError, ValueError) as error:
             with QSignalBlocker(self._channel):
                 self._channel.setCurrentIndex(self._channel.findData(self._camera.capture_channel))
-            self.statusBar().showMessage(f"No se pudo guardar el canal de captura · {error}")
+            self.statusBar().showMessage(f"No se pudo guardar el canal de captura, {error}")
             return
         self._camera = settings
-        self._host.setText(f"Cámara · {settings.host}")
+        self._host.setText(f"Cámara, {settings.host}")
 
     def _change_device(self) -> None:
         try:
@@ -278,7 +278,7 @@ class CaptureWindow(QMainWindow):
         except (OSError, ValueError) as error:
             with QSignalBlocker(self._device):
                 self._device.setCurrentIndex(self._device.findData(self._tracking.device))
-            self.statusBar().showMessage(f"No se pudo guardar el dispositivo YOLO · {error}")
+            self.statusBar().showMessage(f"No se pudo guardar el dispositivo YOLO, {error}")
             return
         self._tracking = settings
         self._detector.configure(replace(settings, detection_enabled=False))
@@ -289,7 +289,7 @@ class CaptureWindow(QMainWindow):
         try:
             save_capture_settings(self._settings)
         except OSError as error:
-            self.statusBar().showMessage(f"No se pudo guardar la configuración de Captura · {error}")
+            self.statusBar().showMessage(f"No se pudo guardar la configuración de Captura, {error}")
 
     def _change_margin(self) -> None:
         self._change_settings()
@@ -347,8 +347,8 @@ class CaptureWindow(QMainWindow):
         source = photo.source_path.name if photo.source_path else f"Canal {photo.channel}"
         width, height = photo.resolution
         self._original_info.setText(
-            f"Original · {source} · {photo.acquired_at:%d/%m/%Y %H:%M:%S} · "
-            f"{width} × {height} px · Nitidez {photo.sharpness:.1f}"
+            f"Original, {source}, {photo.acquired_at:%d/%m/%Y %H:%M:%S}, "
+            f"{width} × {height} px, Nitidez {photo.sharpness:.1f}"
         )
         self._tabs.setCurrentWidget(self._original)
         self._detect_photo()
@@ -364,28 +364,24 @@ class CaptureWindow(QMainWindow):
             if result.detections:
                 self._targets.addItem("Mayor confianza", None)
                 for index, box in enumerate(result.detections):
-                    self._targets.addItem(f"{index + 1} · {box.label} {box.confidence:.0%}", index)
+                    self._targets.addItem(f"{index + 1}, {box.label} {box.confidence:.0%}", index)
         self._show_prepared_images(result)
 
     def _show_prepared_images(self, result: CaptureResult) -> None:
         self._result = result
         self._update_gallery()
         self._render_result()
-        self.statusBar().showMessage(f"YOLO · {result.device} · {len(result.detections)} detecciones")
+        self.statusBar().showMessage(f"YOLO, {texto_estado(result.device)}, {len(result.detections)} detecciones")
 
     def _update_gallery(self) -> None:
         with QSignalBlocker(self._gallery):
             self._gallery.clear()
             for index, image in enumerate(self._result.prepared_images, start=1):
-                thumbnail = _display_image(image.pixels).scaled(
-                    self._gallery.iconSize(), Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
                 box = image.detection
-                text = f"{index} · {box.label} {box.confidence:.0%}" if box else "Foto completa"
-                item = QListWidgetItem(QIcon(QPixmap.fromImage(thumbnail)), text)
+                text = f"{index}, {box.label} {box.confidence:.0%}" if box else "Foto completa"
+                item = QListWidgetItem(text)
                 width, height = image.resolution
-                item.setToolTip(f"{text} · {width} × {height} px · Nitidez {image.sharpness:.1f}")
+                item.setToolTip(f"{text}, {width} × {height} px, Nitidez {image.sharpness:.1f}")
                 self._gallery.addItem(item)
         self._gallery.show()
 
@@ -398,7 +394,7 @@ class CaptureWindow(QMainWindow):
         box = image.detection
         selection = f"{box.label} {box.confidence:.0%}" if box else "Foto completa"
         self._prepared_info.setText(
-            f"Preparada · {selection} · {width} × {height} px · Nitidez {image.sharpness:.1f}"
+            f"Preparada, {selection}, {width} × {height} px, Nitidez {image.sharpness:.1f}"
         )
         with QSignalBlocker(self._gallery):
             self._gallery.setCurrentRow(result.selected_index if result.selected_index is not None else 0)
@@ -467,8 +463,8 @@ class CaptureWindow(QMainWindow):
     def _poll(self) -> None:
         if self._stream is not None:
             snapshot = self._stream.snapshot()
-            device = f" · {snapshot.device}" if snapshot.device else ""
-            self._video_status.setText(f"Vista RTSP {snapshot.channel} · {snapshot.status}{device}")
+            device = f", {texto_estado(snapshot.device)}" if snapshot.device else ""
+            self._video_status.setText(f"Vista RTSP {snapshot.channel}, {texto_estado(snapshot.status)}{device}")
             sequence = snapshot.frame.sequence if snapshot.frame else None
             if sequence != self._sequence:
                 self._sequence = sequence
@@ -487,7 +483,7 @@ class CaptureWindow(QMainWindow):
                     try:
                         completed(future.result())
                     except Exception as error:
-                        self.statusBar().showMessage(f"Captura · {error}")
+                        self.statusBar().showMessage(f"Captura, {error}")
                     self._update_controls()
         if self._closing and self._stream is None and self._job is None and not self._detector.is_alive():
             self.close()

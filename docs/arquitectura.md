@@ -16,6 +16,12 @@ Una única autoridad por sesión de operación administrará el movimiento físi
 
 El coordinador procesa archivos locales por defecto. Para una captura utiliza el `VideoStream` que ya mantiene la sesión. El bucle de vídeo puede ofrecer fotogramas a su mismo `Detector` y conserva la autoridad PTZ en un único `Tracker` con su `IsapiController`. Registros abre un almacén por ámbito. Laboratorio conserva en el suyo las verificaciones manuales por jornada y objetivo. [API y contratos de la etapa 07](../Coordinador/README.md)
 
+En la etapa 08.1, Principal solicita al coordinador la apertura explícita de una `SesionVideo`. El temporizador gráfico actualiza seguimiento y presentación desde un único hilo. RTSP, ISAPI y el detector conservan sus propios trabajadores. Los futuros del coordinador entregan las lecturas y consultas de Registros al hilo gráfico una vez terminadas. [Integración y controles de Principal](../Principal/README.md)
+
+Desde la etapa 08.4.1, el reconocimiento automático combina el OCR de la foto completa y de cada recorte detectado dentro de un solo intento. Identificadores recibe un informe con la geometría de ambas fuentes en coordenadas del original y agrupa las observaciones repetidas con sus evidencias. [Flujo integrado y trazabilidad](../Coordinador/README.md)
+
+Desde la etapa 08.4.2, Principal muestra las evidencias por intento y usa el coordinador para solicitar correcciones y eliminaciones. Registros aplica las modificaciones en transacciones SQLite y conserva los archivos con referencias vigentes. El archivado futuro requerirá definir retención, almacenamiento y restauración antes de incorporarlo al flujo operativo. [API y persistencia de Registros](../Registros/README.md)
+
 ## GPU y portabilidad
 
 - Priorizar CUDA para la inferencia de modelos compatibles. Evaluar NVDEC para la decodificación RTSP y usar la GPU en el procesamiento de imágenes cuando exista una mejora real de rendimiento.

@@ -145,6 +145,17 @@ class CoordinadorOCR:
                  automatica: bool = False, captura: "CaptureSettings | None" = None) -> ProcesamientoFoto:
         if metodo not in METODOS:
             raise ValueError(f"Método OCR desconocido: {metodo}")
+        return self._procesar(ruta, ajustes, automatica, captura, leer_original=metodo != RECORTES,
+                              detectar=metodo != ORIGINAL, respaldo_como_recorte=True)
+
+    def procesar_integrado(self, ruta: str | Path, ajustes: AjustesImagen, *,
+                           automatica: bool = False,
+                           captura: "CaptureSettings | None" = None) -> ProcesamientoFoto:
+        """Lee la foto completa y los recortes con detección en un solo informe."""
+        return self._procesar(ruta, ajustes, automatica, captura, leer_original=True,
+                              detectar=True, respaldo_como_recorte=False)
+
+    def _procesar(self, ruta, ajustes, automatica, captura, *, leer_original, detectar, respaldo_como_recorte):
         inicio = perf_counter()
         original = None
         resultado_recortes = None
@@ -154,7 +165,7 @@ class CoordinadorOCR:
         respaldo = False
         segundos_ocr = 0.0
         foto = lote = None
-        if metodo != ORIGINAL:
+        if detectar:
             try:
                 from Captura.motor import load_photo
                 from Configuracion.captura import load_capture_settings
@@ -178,28 +189,32 @@ class CoordinadorOCR:
             except Exception as exc:
                 lote = None
                 error_recortes = str(exc) or type(exc).__name__
+                respaldo = leer_original and not respaldo_como_recorte
 
-        if metodo != RECORTES:
+        if leer_original:
             try:
                 original = self._leer(foto.pixels if foto is not None else leer(ruta), ajustes, automatica)
                 segundos_ocr += original.segundos
             except Exception as exc:
                 error_original = str(exc) or type(exc).__name__
 
-        if lote is not None:
+        if lote is not None and (lote.detections or respaldo_como_recorte):
             recortes = []
             lectura_completa = original
+            segundos_recortes = 0.0
             for imagen in lote.prepared_images:
                 inicio_recorte = perf_counter()
                 izquierda, arriba, derecha, abajo = imagen.crop_bounds
                 lectura = None
                 error = ""
                 try:
-                    if lectura_completa is not None and imagen.pixels is foto.pixels:
+                    if imagen.pixels is foto.pixels and (lectura_completa is not None or
+                                                         not respaldo_como_recorte):
                         lectura = lectura_completa
+                        error = error_original if lectura is None else ""
                     else:
                         lectura = self._leer(imagen.pixels, ajustes, automatica, izquierda, arriba)
-                        segundos_ocr += lectura.segundos
+                        segundos_recortes += lectura.segundos
                         if imagen.pixels is foto.pixels:
                             lectura_completa = lectura
                 except Exception as exc:
@@ -210,11 +225,13 @@ class CoordinadorOCR:
             validos = [r.resultado for r in recortes if r.resultado is not None]
             if not validos:
                 error_recortes = " · ".join(f"Recorte {i}: {r.error}" for i, r in enumerate(recortes, 1))
+            segundos_ocr += segundos_recortes
             resultado_recortes = ResultadoRecortes(combinar_regiones(r.regiones for r in validos),
-                                                  sum(r.segundos for r in validos),
+                                                  sum(r.segundos for r in validos) if respaldo_como_recorte
+                                                  else segundos_recortes,
                                                   validos[0].dispositivo if validos else "",
                                                   tuple(recortes))
-        preferencias = self._preferencias_yolo if metodo != ORIGINAL else None
+        preferencias = self._preferencias_yolo if detectar else None
         return ProcesamientoFoto(original=original, recortes=resultado_recortes, error_original=error_original,
                                  error_recortes=error_recortes, segundos_deteccion=deteccion,
                                  dispositivo_yolo=dispositivo, segundos_total=perf_counter() - inicio,

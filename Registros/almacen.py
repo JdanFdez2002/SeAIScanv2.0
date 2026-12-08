@@ -9,6 +9,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from zipfile import ZipFile
 
+from Identificadores.reglas import normalizar_patente
+from Registros.seleccion import codigo_vigente
+
 BASE = "registros.sqlite3"
 FOTOS = "evidencias-registros"
 ESQUEMA = (
@@ -89,7 +92,7 @@ class Almacen:
             if version == 0 and not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
                 for sentencia in ESQUEMA:
                     db.execute(sentencia)
-            elif version not in (1, 2, 3) or not db.execute(
+            elif version not in (1, 2, 3, 4, 5) or not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='view' AND name='resumen'"
             ).fetchone():
                 raise ValueError(f"Base de Registros desconocida o versión incompatible ({version}).")
@@ -127,6 +130,18 @@ class Almacen:
                 db.execute("PRAGMA user_version=3")
             if db.execute("SELECT nombre FROM ambito").fetchone()[0] != ambito:
                 raise ValueError("La carpeta de Registros pertenece al otro ámbito de trabajo.")
+            if version < 4:
+                db.execute("""CREATE TABLE seleccion_camion (
+                    lectura_id INTEGER PRIMARY KEY REFERENCES lecturas, incluida INTEGER NOT NULL
+                    CHECK(incluida IN (0,1)))""")
+                db.execute("PRAGMA user_version=4")
+            if version < 5:
+                db.execute("CREATE TABLE secuencias (tabla TEXT PRIMARY KEY, ultimo INTEGER NOT NULL)")
+                for tabla in ("lecturas", "sesiones"):
+                    db.execute(f"INSERT INTO secuencias SELECT ?,coalesce(max(id),0) FROM {tabla}", (tabla,))
+                db.execute("ALTER TABLE intentos ADD COLUMN sesion_original_id INTEGER")
+                db.execute("UPDATE intentos SET sesion_original_id=sesion_id")
+                db.execute("PRAGMA user_version=5")
 
     @contextmanager
     def transaccion(self, *, escribir=False):
@@ -160,7 +175,8 @@ class Almacen:
         destino = self.destino_salida(destino)
         if destino.suffix.lower() != ".zip":
             raise ValueError("El respaldo requiere un destino con extensión .zip.")
-        with TemporaryDirectory() as tmp, destino_atomico(destino) as salida:
+        # Protege los archivos del inventario durante la copia y la compresión.
+        with self.transaccion(escribir=True), TemporaryDirectory() as tmp, destino_atomico(destino) as salida:
             copia = Path(tmp) / BASE
             with closing(sqlite3.connect(copia)) as bd, closing(sqlite3.connect(self.carpeta / BASE)) as origen:
                 origen.backup(bd)
@@ -169,6 +185,20 @@ class Almacen:
                     for (ruta,) in bd.execute("SELECT ruta FROM archivos"):
                         zipfile.write(ruta_evidencia(self.carpeta, ruta), ruta)
         return destino
+
+    def retirar_evidencias(self, rutas):
+        """Retira archivos después del commit, comprobando si se volvieron a registrar."""
+        fallidas = []
+        if rutas:
+            with self.transaccion(escribir=True) as repo:
+                for ruta in rutas:
+                    if repo.db.execute("SELECT 1 FROM archivos WHERE ruta=?", (ruta,)).fetchone():
+                        continue
+                    try:
+                        ruta_evidencia(self.carpeta, ruta).unlink(missing_ok=True)
+                    except (OSError, ValueError):
+                        fallidas.append(ruta)
+        return fallidas
 
 
 def ruta_evidencia(carpeta, relativa):
@@ -187,6 +217,10 @@ class Repositorio:
 
     def filas(self, sql, params=()):
         return [dict(f) for f in self.db.execute(sql, params)]
+
+    def siguiente_id(self, tabla):
+        return self.db.execute("UPDATE secuencias SET ultimo=ultimo+1 WHERE tabla=? RETURNING ultimo",
+                               (tabla,)).fetchone()[0]
 
     def iniciar_importacion(self, firma):
         nueva = self.db.execute("INSERT OR IGNORE INTO importaciones VALUES (?)", (firma,)).rowcount
@@ -231,11 +265,12 @@ class Repositorio:
             tmp.unlink(missing_ok=True)
 
     def insertar_lectura(self, datos):
+        id_ = self.siguiente_id("lecturas")
         return self.db.execute("""INSERT INTO lecturas
-            (instante,origen_fecha,texto_original,texto_normalizado,tipo_original,codigo,tipo,
+            (id,instante,origen_fecha,texto_original,texto_normalizado,tipo_original,codigo,tipo,
              confianza_ocr,validacion,candidato,sesion_id,importacion,origen,motivo_fallo)
-            VALUES (:instante,:origen_fecha,:original,:normalizado,:tipo,:normalizado,:tipo,
-             :confianza,:validacion,:candidato,:sesion_id,:importacion,:origen,:motivo_fallo)""", datos).lastrowid
+            VALUES (:id,:instante,:origen_fecha,:original,:normalizado,:tipo,:normalizado,:tipo,
+             :confianza,:validacion,:candidato,:sesion_id,:importacion,:origen,:motivo_fallo)""", dict(datos, id=id_)).lastrowid
 
     def intento(self, intento_id, *, con_traza=False):
         campos = "i.*" if con_traza else "i.archivo,i.fecha_foto,i.origen_fecha,i.sesion_id,i.jornada,i.objetivo"
@@ -257,7 +292,7 @@ class Repositorio:
         self.db.execute(f"""INSERT INTO historial(instante,accion,{columna},anterior,posterior,motivo)
             VALUES (?,?,?,?,?,?)""", (ahora(), accion, id_, serializar(antes), serializar(despues), motivo))
 
-    def listar(self, f, inicio=None, fin=None, *, codigo_pendiente=None):
+    def listar(self, f, inicio=None, fin=None, *, codigo_pendiente=None, con_seleccion=False):
         filtros = []
         params = []
         for campo in ("tipo", "validacion", "estado", "sesion_id", "grupo_id"):
@@ -271,9 +306,11 @@ class Repositorio:
                 filtros.append(condicion)
                 params.append(valor)
         if f.codigo:
+            self.db.create_function("normalizar_patente", 1, normalizar_patente, deterministic=True)
             filtros.append("(instr(upper(codigo),upper(?)) OR instr(upper(texto_original),upper(?)) "
-                           "OR instr(upper(texto_normalizado),upper(?)))")
-            params.extend([f.codigo] * 3)
+                           "OR instr(upper(texto_normalizado),upper(?)) "
+                           "OR (tipo='Patente' AND upper(normalizar_patente(codigo))=upper(?)))")
+            params.extend([f.codigo] * 3 + [normalizar_patente(f.codigo)])
         if f.vinculada is not None:
             filtros.append("(sesion_id IS NOT NULL OR grupo_id IS NOT NULL)=?")
             params.append(f.vinculada)
@@ -281,7 +318,12 @@ class Repositorio:
             filtros.append("codigo_pendiente=?")
             params.append(codigo_pendiente)
         where = " WHERE " + " AND ".join(filtros) if filtros else ""
-        return self.filas("SELECT * FROM resumen" + where + " ORDER BY instante DESC,id DESC", params)
+        consulta = ("SELECT r.*, s.incluida FROM resumen r LEFT JOIN seleccion_camion s ON s.lectura_id=r.id"
+                    if con_seleccion else "SELECT * FROM resumen")
+        filas = self.filas(consulta + where + " ORDER BY instante DESC,id DESC", params)
+        for fila in filas:
+            fila["codigo"] = codigo_vigente(fila["codigo"], fila["tipo"])
+        return filas
 
     def lectura(self, id_):
         fila = self.db.execute("SELECT * FROM resumen WHERE id=?", (id_,)).fetchone()
@@ -289,8 +331,64 @@ class Repositorio:
             raise ValueError(f"No existe la lectura {id_}.")
         return dict(fila)
 
+    def lecturas_con_seleccion(self, ids):
+        return self.filas("""SELECT l.id,l.sesion_id,l.tipo,l.codigo,l.estado,l.origen,l.motivo_fallo,s.incluida
+            FROM lecturas l LEFT JOIN seleccion_camion s ON s.lectura_id=l.id
+            WHERE l.id IN (SELECT value FROM json_each(?)) ORDER BY l.id""", (serializar(ids),))
+
+    def eliminar_lecturas(self, ids):
+        seleccion = serializar(ids)
+        archivos = self.filas("""SELECT DISTINCT archivo FROM evidencias
+            WHERE lectura_id IN (SELECT value FROM json_each(?)) AND archivo IS NOT NULL""", (seleccion,))
+        importaciones = self.filas("""SELECT DISTINCT importacion FROM lecturas
+            WHERE id IN (SELECT value FROM json_each(?)) AND importacion IS NOT NULL""", (seleccion,))
+        for tabla in ("seleccion_camion", "lecturas_intento", "evidencias", "historial"):
+            self.db.execute(f"DELETE FROM {tabla} WHERE lectura_id IN (SELECT value FROM json_each(?))", (seleccion,))
+        self.db.execute("DELETE FROM lecturas WHERE id IN (SELECT value FROM json_each(?))", (seleccion,))
+        self.db.executemany("""DELETE FROM importaciones WHERE sha256=? AND NOT EXISTS
+            (SELECT 1 FROM lecturas WHERE importacion=importaciones.sha256)""",
+            [(fila["importacion"],) for fila in importaciones])
+        return {fila["archivo"] for fila in archivos}
+
+    def eliminar_inspecciones(self, ids):
+        seleccion = serializar(ids)
+        activas = self.filas("""SELECT DISTINCT i.sesion_id AS id FROM intentos i
+            WHERE i.estado='en curso' AND i.sesion_id IN (SELECT value FROM json_each(?))
+            UNION
+            SELECT DISTINCT l.sesion_id FROM intentos i JOIN lecturas_intento li ON li.intento_id=i.id
+            JOIN lecturas l ON l.id=li.lectura_id
+            WHERE i.estado='en curso' AND l.sesion_id IN (SELECT value FROM json_each(?))""", (seleccion, seleccion))
+        if activas:
+            nombres = ", ".join(f"#{fila['id']}" for fila in activas)
+            raise ValueError(f"Hay procesamientos en curso en las inspecciones {nombres}.")
+        lecturas = self.filas("SELECT id FROM lecturas WHERE sesion_id IN (SELECT value FROM json_each(?))", (seleccion,))
+        ids_lecturas = [fila["id"] for fila in lecturas]
+        intentos_compartidos = self.filas("""SELECT DISTINCT i.id FROM intentos i
+            JOIN lecturas_intento li ON li.intento_id=i.id
+            WHERE i.sesion_id IS NULL AND i.sesion_original_id IS NOT NULL
+            AND li.lectura_id IN (SELECT value FROM json_each(?))""", (serializar(ids_lecturas),))
+        archivos = self.eliminar_lecturas(ids_lecturas)
+        retirados = self.db.execute("""DELETE FROM intentos
+            WHERE (sesion_id IN (SELECT value FROM json_each(?)) OR id IN (SELECT value FROM json_each(?)))
+            AND NOT EXISTS (SELECT 1 FROM lecturas_intento WHERE intento_id=intentos.id)
+            RETURNING archivo""", (seleccion, serializar([fila["id"] for fila in intentos_compartidos]))).fetchall()
+        archivos.update(fila[0] for fila in retirados if fila[0] is not None)
+        # Un intento compartido conserva su traza y los vínculos de las lecturas supervivientes.
+        for campo, cambio in (("sesion_id", "UPDATE intentos SET sesion_id=NULL"),
+                              ("sesion_id", "DELETE FROM historial"), ("id", "DELETE FROM sesiones")):
+            self.db.execute(f"{cambio} WHERE {campo} IN (SELECT value FROM json_each(?))", (seleccion,))
+        return len(lecturas), archivos
+
+    def retirar_archivos_huerfanos(self, archivos):
+        return [fila[0] for fila in self.db.execute("""DELETE FROM archivos
+            WHERE sha256 IN (SELECT value FROM json_each(?))
+            AND NOT EXISTS (SELECT 1 FROM evidencias WHERE archivo=archivos.sha256)
+            AND NOT EXISTS (SELECT 1 FROM intentos WHERE archivo=archivos.sha256)
+            RETURNING ruta""", (serializar(sorted(archivos)),))]
+
     def detalle(self, id_):
         fila = self.lectura(id_)
+        fila["codigo"] = codigo_vigente(fila["codigo"], fila["tipo"])
         vinculo = self.db.execute("SELECT intento_id FROM lecturas_intento WHERE lectura_id=?", (id_,)).fetchone()
         fila["intento_id"] = vinculo[0] if vinculo else None
         candidato = self.db.execute("SELECT candidato FROM lecturas WHERE id=?", (id_,)).fetchone()[0]
@@ -346,7 +444,8 @@ class Repositorio:
 
     def crear_coleccion(self, entidad, nombre):
         tabla, fecha = {"sesion": ("sesiones", "inicio"), "grupo": ("grupos", "creacion")}[entidad]
-        id_ = self.db.execute(f"INSERT INTO {tabla}(nombre,{fecha}) VALUES (?,?)", (nombre, ahora())).lastrowid
+        siguiente = self.siguiente_id(tabla) if entidad == "sesion" else None
+        id_ = self.db.execute(f"INSERT INTO {tabla}(id,nombre,{fecha}) VALUES (?,?,?)", (siguiente, nombre, ahora())).lastrowid
         self.anotar(entidad, id_, "creación", despues=self.coleccion(entidad, id_))
         return id_
 

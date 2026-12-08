@@ -7,9 +7,10 @@ from pathlib import Path
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
-    QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget,
+    QLineEdit, QMainWindow, QMenu, QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from Interfaz.componentes import mensaje
 from Configuracion import registros as configuracion
 from Registros import FiltrosRegistros, MotorRegistros
 from Registros.dialogos import (
@@ -26,7 +27,7 @@ class Ventana(QMainWindow):
         super().__init__()
         self.motor = motor
         self.filtros = FiltrosRegistros()
-        self.setWindowTitle("SeAIScan · Registros")
+        self.setWindowTitle("SeAIScan, Registros")
         self.resize(1160, 720)
         central = QWidget()
         self.setCentralWidget(central)
@@ -116,7 +117,7 @@ class Ventana(QMainWindow):
         try:
             funcion()
         except ERRORES as exc:
-            QMessageBox.warning(self, "Registros", str(exc))
+            mensaje(self, "Registros", str(exc))
 
     def accion(self, menu, titulo, funcion):
         accion = QAction(titulo, menu)
@@ -137,7 +138,7 @@ class Ventana(QMainWindow):
         llenar(self.colecciones["grupo"], [(g["id"], g["nombre"], fecha_local(g["creacion"]), g["lecturas"])
                                           for g in grupos])
         activa = next((s["nombre"] for s in sesiones if s["fin"] is None), None)
-        self.activa.setText(f"Sesión activa · {activa}" if activa else "Sin sesión activa")
+        self.activa.setText(f"Sesión activa, {activa}" if activa else "Sin sesión activa")
         self.statusBar().showMessage(str(self.motor.carpeta))
 
     def mostrar(self, filtros):
@@ -150,14 +151,14 @@ class Ventana(QMainWindow):
         vinculadas = sum(r["sesion_id"] is not None or r["grupo_id"] is not None for r in filas)
         contexto = ""
         if filtros.sesion_id is not None:
-            contexto = f"Sesión {filtros.sesion_id} · "
+            contexto = f"Sesión {filtros.sesion_id}, "
         elif filtros.grupo_id is not None:
-            contexto = f"Agrupación {filtros.grupo_id} · "
+            contexto = f"Agrupación {filtros.grupo_id}, "
         elif filtros != FiltrosRegistros():
-            contexto = "Historial filtrado · "
+            contexto = "Historial filtrado, "
         sin_codigo = sum(r["codigo_pendiente"] for r in filas)
-        self.resumen.setText(f"{contexto}{len(filas)} lecturas · {vinculadas} vinculadas · "
-                             f"{len(filas) - vinculadas} pendientes de asociación · {sin_codigo} sin código")
+        self.resumen.setText(f"{contexto}{len(filas)} lecturas, {vinculadas} vinculadas, "
+                             f"{len(filas) - vinculadas} pendientes de asociación, {sin_codigo} sin código")
 
     def buscar(self):
         self.mostrar(replace(self.filtros, codigo=self.busqueda.text().strip()))
@@ -239,7 +240,7 @@ class Ventana(QMainWindow):
             filas = self.motor.colecciones(entidad)
             if not filas:
                 raise ValueError("Primero cree una sesión o agrupación de destino.")
-            opciones = {f"{r['id']} · {r['nombre']}": r["id"] for r in filas}
+            opciones = {f"{r['id']}, {r['nombre']}": r["id"] for r in filas}
             opcion, ok = QInputDialog.getItem(self, "Asociar lecturas", f"Destino para {len(ids)} lecturas",
                                               list(opciones), 0, False)
             if not ok:
@@ -255,11 +256,11 @@ class Ventana(QMainWindow):
             return
         filas = self.motor.sugerir(id_, minutos)
         if not filas:
-            QMessageBox.information(self, "Sugerencias", "No hay lecturas vigentes sin agrupación en ese intervalo.")
+            mensaje(self, "Sugerencias", "No hay lecturas vigentes sin agrupación en ese intervalo.")
             return
         ancla = self.motor.detalle(id_)
         dialogo = QDialog(self)
-        dialogo.setWindowTitle(f"Sugerencias para la lectura {id_} · {ancla['codigo']}")
+        dialogo.setWindowTitle(f"Sugerencias para la lectura {id_}, {ancla['codigo']}")
         dialogo.resize(800, 430)
         layout = QVBoxLayout(dialogo)
         layout.addWidget(QLabel("Seleccione las lecturas que corresponden a la misma inspección."))
@@ -310,7 +311,7 @@ class Ventana(QMainWindow):
     def historial_coleccion(self, entidad):
         id_ = self.ids(entidad, uno=True)
         dialogo = QDialog(self)
-        dialogo.setWindowTitle(f"Historial · {id_}")
+        dialogo.setWindowTitle(f"Historial, {id_}")
         dialogo.resize(640, 440)
         layout = QVBoxLayout(dialogo)
         layout.addWidget(texto_solo(texto_historial(self.motor.historial_coleccion(entidad, id_))))
@@ -352,7 +353,7 @@ def main():
     try:
         ventana = Ventana(MotorRegistros())
     except ERRORES as exc:
-        QMessageBox.critical(None, "Abrir Registros", str(exc))
+        mensaje(None, "Abrir Registros", str(exc))
         return 1
     ventana.show()
     return app.exec()

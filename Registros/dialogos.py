@@ -36,8 +36,8 @@ def botones(dialogo, aceptar="Aceptar"):
     return caja
 
 
-def tabla(columnas, multiple=False):
-    vista = QTableWidget(0, len(columnas))
+def tabla(columnas, multiple=False, *, clase=QTableWidget):
+    vista = clase(0, len(columnas))
     vista.setHorizontalHeaderLabels(columnas)
     vista.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     modos = QAbstractItemView.SelectionMode
@@ -176,7 +176,7 @@ class Correccion(QDialog):
         super().__init__(parent)
         pendiente = lectura["codigo_pendiente"]
         accion = "Completar código" if pendiente else "Corregir lectura"
-        self.setWindowTitle(f"{accion} · {lectura['id']}")
+        self.setWindowTitle(f"{accion}, {lectura['id']}")
         form = QFormLayout(self)
         original = QLineEdit(lectura["texto_original"])
         original.setReadOnly(True)
@@ -202,7 +202,7 @@ def texto_solo(texto):
 def texto_historial(eventos):
     lineas = []
     for e in eventos:
-        lineas.append(f"{fecha_local(e['instante'])} · {e['accion']}")
+        lineas.append(f"{fecha_local(e['instante'])}, {e['accion']}")
         for etiqueta, campo in (("Antes", "anterior"), ("Después", "posterior")):
             if e[campo] is not None:
                 lineas.append(f"  {etiqueta}: {json.dumps(e[campo], ensure_ascii=False)}")
@@ -215,10 +215,8 @@ def texto_historial(eventos):
 class Detalle(QDialog):
     def __init__(self, motor, lectura, parent):
         super().__init__(parent)
-        self.motor = motor
-        self.evidencias = lectura["evidencias"]
         codigo = lectura["codigo"] or "Código pendiente"
-        self.setWindowTitle(f"Lectura {lectura['id']} · {codigo}")
+        self.setWindowTitle(f"Lectura {lectura['id']}, {codigo}")
         self.resize(820, 610)
         layout = QVBoxLayout(self)
         cabecera = texto_solo("\n".join([
@@ -233,13 +231,24 @@ class Detalle(QDialog):
         layout.addWidget(cabecera)
         tabs = QTabWidget()
         layout.addWidget(tabs)
-        fotos = QWidget()
-        pagina = QVBoxLayout(fotos)
+        tabs.addTab(VisorEvidencias(motor, lectura["evidencias"]), "Fotografías y recortes")
+        tabs.addTab(texto_solo(texto_historial(lectura["historial"])), "Historial")
+        if lectura["candidato"]:
+            tabs.addTab(texto_solo(json.dumps(lectura["candidato"], ensure_ascii=False, indent=2)),
+                        "Resultado de Identificadores")
+
+
+class VisorEvidencias(QWidget):
+    def __init__(self, motor, evidencias, parent=None):
+        super().__init__(parent)
+        self.motor = motor
+        self.evidencias = evidencias
+        pagina = QVBoxLayout(self)
         self.lista = QComboBox()
         for e in self.evidencias:
-            limites = f" · {e['limites']}" if e["limites"] else ""
-            falta = "" if e["ruta"] else " · archivo ausente"
-            self.lista.addItem(f"{e['rol'].capitalize()} · {e['nombre']}{limites}{falta}")
+            limites = f", {e['limites']}" if e["limites"] else ""
+            falta = "" if e["ruta"] else ", archivo ausente"
+            self.lista.addItem(f"{e['rol'].capitalize()}, {e['nombre']}{limites}{falta}")
         pagina.addWidget(self.lista)
         self.completa = QCheckBox("Tamaño original")
         pagina.addWidget(self.completa)
@@ -248,11 +257,6 @@ class Detalle(QDialog):
         self.imagen = QLabel()
         self.scroll.setWidget(self.imagen)
         pagina.addWidget(self.scroll)
-        tabs.addTab(fotos, "Fotografías y recortes")
-        tabs.addTab(texto_solo(texto_historial(lectura["historial"])), "Historial")
-        if lectura["candidato"]:
-            tabs.addTab(texto_solo(json.dumps(lectura["candidato"], ensure_ascii=False, indent=2)),
-                        "Resultado de Identificadores")
         self.lista.currentIndexChanged.connect(self.cargar)
         self.completa.toggled.connect(self.escalar)
         self.pixmap = QPixmap()
