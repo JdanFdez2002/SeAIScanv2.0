@@ -584,55 +584,60 @@ class EvaluacionCampo:
     def consultar_jornada(self, jornada):
         """Instantánea consistente, incluidos camiones, objetivos y adquisiciones sin resultado."""
         with self._almacen.transaccion() as repo:
-            datos = _jornada(repo, jornada)
+            return self.leer_jornada(repo, jornada)
 
-            def filas(sql, *jsons):
-                return [_decodificar(f, *jsons) for f in repo.filas(sql, (jornada,))]
+    @staticmethod
+    def leer_jornada(repo, jornada):
+        """Proyección de campo compartida con lectores externos de la base técnica."""
+        datos = _jornada(repo, jornada)
 
-            datos["cambios"] = filas("SELECT instante,estado FROM cambios_jornada WHERE jornada=? ORDER BY id")
-            datos["ediciones"] = filas("SELECT * FROM ediciones_jornada WHERE jornada=? ORDER BY id", "anterior", "posterior")
-            datos["inspecciones"] = filas("""SELECT s.*,c.condiciones,p.fuente AS inspeccion_operativa
-                FROM inspecciones_campo c JOIN sesiones s ON s.id=c.sesion_id
-                LEFT JOIN sesiones_principal p ON p.sesion=s.id WHERE c.jornada=? ORDER BY s.id""", "condiciones")
-            datos["objetivos"] = filas("""SELECT o.*,coalesce((SELECT v.estado FROM verificaciones v
-                WHERE v.objetivo=o.id AND v.jornada=c.jornada ORDER BY v.id DESC LIMIT 1),'no verificado') AS estado_referencia,
-                (SELECT count(i.archivo) FROM evaluaciones_captura e JOIN intentos i ON i.id=e.intento
-                 WHERE e.objetivo=o.id AND e.evaluado) AS capturas
-                FROM objetivos o JOIN inspecciones_campo c USING(sesion_id) WHERE c.jornada=? ORDER BY o.rowid""")
-            for obj in datos["objetivos"]:
-                obj["estado_captura"] = "con captura" if obj["capturas"] else "sin captura"
-            datos["intentos"] = filas("""SELECT i.id,i.sesion_original_id AS sesion_id,i.inicio,i.fecha_foto,i.origen_fecha,
-                i.estado,i.traza,a.ruta AS foto,c.entrada,c.condiciones,c.sugeridos FROM capturas_campo c
-                JOIN intentos i ON i.id=c.intento LEFT JOIN archivos a ON a.sha256=i.archivo
-                WHERE i.jornada=? ORDER BY i.inicio""", "entrada", "condiciones", "traza", "sugeridos")
-            datos["objetivos_intento"] = filas("""SELECT e.*,CASE WHEN e.evaluado AND i.archivo IS NOT NULL THEN
-                sum(e.evaluado AND i.archivo IS NOT NULL) OVER (PARTITION BY e.objetivo ORDER BY i.inicio,i.rowid)
-                END AS numero_revisado FROM evaluaciones_captura e JOIN intentos i ON i.id=e.intento
-                WHERE i.jornada=? ORDER BY i.inicio,i.rowid,e.objetivo""")
-            datos["revisiones_objetivo"] = filas("""SELECT r.* FROM revisiones_objetivo r JOIN intentos i ON i.id=r.intento
-                WHERE i.jornada=? ORDER BY r.id""")
-            datos["lecturas"] = filas("""SELECT r.*,li.intento_id,li.candidato,li.recorte,s.incluida,
-                p.fuente AS lectura_operativa,p.intento_fuente,
-                (SELECT e.objetivo FROM intervenciones_campo e WHERE e.lectura=r.id ORDER BY e.id DESC LIMIT 1) AS objetivo
-                FROM resumen r LEFT JOIN inspecciones_campo c ON c.sesion_id=r.sesion_id
-                LEFT JOIN lecturas_principal p ON p.lectura=r.id
-                LEFT JOIN lecturas_intento li ON li.lectura_id=r.id LEFT JOIN seleccion_camion s ON s.lectura_id=r.id
-                WHERE coalesce(p.jornada,c.jornada)=? ORDER BY r.id""")
-            for lectura in datos["lecturas"]:
-                lectura["codigo"] = codigo_vigente(lectura["codigo"], lectura["tipo"])
-            datos["intervenciones"] = filas("""SELECT e.* FROM intervenciones_campo e JOIN lecturas l ON l.id=e.lectura
-                LEFT JOIN inspecciones_campo c ON c.sesion_id=l.sesion_id LEFT JOIN lecturas_principal p ON p.lectura=l.id
-                WHERE coalesce(p.jornada,c.jornada)=? ORDER BY e.id""", "anterior", "posterior")
-            datos["bajas_operativas"] = filas("SELECT * FROM bajas_principal WHERE jornada=? ORDER BY instante")
-            datos["periodos_principal"] = filas("SELECT * FROM periodos_principal WHERE jornada=? ORDER BY id", "entorno")
-            datos["referencias"] = filas("""SELECT v.* FROM verificaciones v WHERE v.jornada=? ORDER BY v.id""", "codigos")
-            previas = {}
-            for referencia in datos["referencias"]:
-                objetivo = referencia["objetivo"]
-                referencia["anterior"] = previas.get(objetivo)
-                previas[objetivo] = {"estado": referencia["estado"], "codigos": referencia["codigos"]}
-            datos["revisiones_deteccion"] = filas("""SELECT d.* FROM revisiones_deteccion d
-                JOIN intentos i ON i.id=d.intento WHERE i.jornada=? ORDER BY d.id""")
-            datos["observaciones"] = filas("""SELECT o.*, (SELECT json_group_array(categoria) FROM categorias_observacion
-                WHERE observacion=o.id) AS categorias FROM observaciones_campo o WHERE jornada=? ORDER BY id""", "categorias")
-            return datos
+        def filas(sql, *jsons):
+            return [_decodificar(f, *jsons) for f in repo.filas(sql, (jornada,))]
+
+        datos["cambios"] = filas("SELECT instante,estado FROM cambios_jornada WHERE jornada=? ORDER BY id")
+        datos["ediciones"] = filas("SELECT * FROM ediciones_jornada WHERE jornada=? ORDER BY id", "anterior", "posterior")
+        datos["inspecciones"] = filas("""SELECT s.*,c.condiciones,p.fuente AS inspeccion_operativa
+            FROM inspecciones_campo c JOIN sesiones s ON s.id=c.sesion_id
+            LEFT JOIN sesiones_principal p ON p.sesion=s.id WHERE c.jornada=? ORDER BY s.id""", "condiciones")
+        datos["objetivos"] = filas("""SELECT o.*,coalesce((SELECT v.estado FROM verificaciones v
+            WHERE v.objetivo=o.id AND v.jornada=c.jornada ORDER BY v.id DESC LIMIT 1),'no verificado') AS estado_referencia,
+            (SELECT count(i.archivo) FROM evaluaciones_captura e JOIN intentos i ON i.id=e.intento
+             WHERE e.objetivo=o.id AND e.evaluado) AS capturas
+            FROM objetivos o JOIN inspecciones_campo c USING(sesion_id) WHERE c.jornada=? ORDER BY o.rowid""")
+        for obj in datos["objetivos"]:
+            obj["estado_captura"] = "con captura" if obj["capturas"] else "sin captura"
+        datos["intentos"] = filas("""SELECT i.id,i.sesion_original_id AS sesion_id,i.inicio,i.fecha_foto,i.origen_fecha,
+            i.estado,i.traza,a.ruta AS foto,c.entrada,c.condiciones,c.sugeridos FROM capturas_campo c
+            JOIN intentos i ON i.id=c.intento LEFT JOIN archivos a ON a.sha256=i.archivo
+            WHERE i.jornada=? ORDER BY i.inicio""", "entrada", "condiciones", "traza", "sugeridos")
+        datos["objetivos_intento"] = filas("""SELECT e.*,CASE WHEN e.evaluado AND i.archivo IS NOT NULL THEN
+            sum(e.evaluado AND i.archivo IS NOT NULL) OVER (PARTITION BY e.objetivo ORDER BY i.inicio,i.rowid)
+            END AS numero_revisado FROM evaluaciones_captura e JOIN intentos i ON i.id=e.intento
+            WHERE i.jornada=? ORDER BY i.inicio,i.rowid,e.objetivo""")
+        datos["revisiones_objetivo"] = filas("""SELECT r.* FROM revisiones_objetivo r JOIN intentos i ON i.id=r.intento
+            WHERE i.jornada=? ORDER BY r.id""")
+        datos["lecturas"] = filas("""SELECT r.*,li.intento_id,li.candidato,li.recorte,s.incluida,
+            p.fuente AS lectura_operativa,p.intento_fuente,
+            (SELECT e.objetivo FROM intervenciones_campo e WHERE e.lectura=r.id ORDER BY e.id DESC LIMIT 1) AS objetivo
+            FROM resumen r LEFT JOIN inspecciones_campo c ON c.sesion_id=r.sesion_id
+            LEFT JOIN lecturas_principal p ON p.lectura=r.id
+            LEFT JOIN lecturas_intento li ON li.lectura_id=r.id LEFT JOIN seleccion_camion s ON s.lectura_id=r.id
+            WHERE coalesce(p.jornada,c.jornada)=? ORDER BY r.id""")
+        for lectura in datos["lecturas"]:
+            lectura["codigo"] = codigo_vigente(lectura["codigo"], lectura["tipo"])
+        datos["intervenciones"] = filas("""SELECT e.* FROM intervenciones_campo e JOIN lecturas l ON l.id=e.lectura
+            LEFT JOIN inspecciones_campo c ON c.sesion_id=l.sesion_id LEFT JOIN lecturas_principal p ON p.lectura=l.id
+            WHERE coalesce(p.jornada,c.jornada)=? ORDER BY e.id""", "anterior", "posterior")
+        datos["bajas_operativas"] = filas("SELECT * FROM bajas_principal WHERE jornada=? ORDER BY instante")
+        datos["periodos_principal"] = filas("SELECT * FROM periodos_principal WHERE jornada=? ORDER BY id", "entorno")
+        datos["referencias"] = filas("""SELECT v.* FROM verificaciones v WHERE v.jornada=? ORDER BY v.id""", "codigos")
+        previas = {}
+        for referencia in datos["referencias"]:
+            objetivo = referencia["objetivo"]
+            referencia["anterior"] = previas.get(objetivo)
+            previas[objetivo] = {"estado": referencia["estado"], "codigos": referencia["codigos"]}
+        datos["revisiones_deteccion"] = filas("""SELECT d.* FROM revisiones_deteccion d
+            JOIN intentos i ON i.id=d.intento WHERE i.jornada=? ORDER BY d.id""")
+        datos["observaciones"] = filas("""SELECT o.*, (SELECT json_group_array(categoria) FROM categorias_observacion
+            WHERE observacion=o.id) AS categorias FROM observaciones_campo o WHERE jornada=? ORDER BY id""", "categorias")
+        return datos

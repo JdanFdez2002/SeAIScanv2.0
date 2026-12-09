@@ -1,4 +1,4 @@
-# Laboratorio de terreno, etapa 09.2
+# Laboratorio de terreno, etapa 09.3
 
 Laboratorio registra qué camiones y objetivos físicos se evaluaron, qué devolvió el sistema y qué comprobó una persona.
 
@@ -108,7 +108,7 @@ Las tres entradas de adquisición aceptan `disparo` y `operador`. Los modos `man
 
 La traza contiene la configuración efectiva, las versiones y huellas disponibles, cajas, clases y confianzas YOLO, regiones y orientaciones OCR, texto original, reconstrucciones, alternativas, incidencias y tiempos por etapa. La resolución y los canales en `procesamiento` corresponden a los píxeles decodificados que recibió el motor. Los parámetros de cámara y el canal efectivo están en `traza.configuracion`. Los tiempos internos pueden estar anidados. El original se resuelve con `lab.coordinador.ruta_evidencia(foto)` y `lab.coordinador.leer_recorte(id, indice)` recupera los píxeles mediante el original y sus límites. [Contrato de la traza](../Coordinador/README.md)
 
-## Criterios para estadísticas posteriores
+## Criterios de evaluación
 
 1. **Código correcto entre candidatos.** Compara el identificador reconstruido de cada candidato original asignado al objetivo con su referencia comprobada. Conserva por separado las alternativas textuales de Identificadores. Para dos objetivos con la misma clase, la mera presencia de un código en la foto resulta insuficiente para atribuir un acierto.
 2. **Sugerencia automática correcta.** Compara la referencia con el código y clase originales de las lecturas de la lista `sugeridos` del intento. Esa lista se fija al cerrar el procesamiento con la regla compartida de agrupación y sugerencia de Registros, aplicada a las lecturas de la captura. El archivo conserva los candidatos de la traza incluso si falló el alta de una lectura.
@@ -120,7 +120,9 @@ Para falsos positivos de YOLO, utiliza los dictámenes explícitos por caja. Una
 
 ## Etapas posteriores
 
-Quedan la validación funcional y en terreno, el cálculo y presentación de estadísticas y los informes PDF y Excel.
+El motor estadístico se consulta desde Python. La documentación incluye filtros, definiciones, ejemplos de consulta y casos de validación manual. [Motor estadístico de Laboratorio](estadisticas.md)
+
+Quedan la validación funcional y en terreno, el panel interactivo y los informes PDF y Excel.
 
 ## Manejo de Jornadas, Evaluación e Historial
 

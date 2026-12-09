@@ -1,6 +1,6 @@
 """Proyección operativa de lecturas. Cada observación original conserva su ID."""
 from Compartido.identificadores import Clase, Validacion
-from Identificadores.reglas import normalizar_patente
+from Identificadores.reglas import compactar_iso, normalizar_patente
 
 TIPOS_CAMION = (Clase.PRECINTO, Clase.CONTENEDOR, Clase.PATENTE)
 
@@ -14,6 +14,15 @@ def lectura_incluida(fila):
 
 def codigo_vigente(codigo, tipo):
     return normalizar_patente(codigo) if tipo == Clase.PATENTE else codigo
+
+
+def codigo_comparable(codigo, tipo):
+    """Clave textual para comparar referencias. Los guiones del precinto pueden ser significativos."""
+    if tipo == Clase.CONTENEDOR:
+        return compactar_iso(codigo)
+    if tipo == Clase.PRECINTO:
+        return "".join(codigo.upper().split())
+    return codigo_vigente(codigo, tipo).strip().upper()
 
 
 def agrupar(filas):
